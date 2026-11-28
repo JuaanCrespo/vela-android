@@ -27,6 +27,8 @@ enum class DatasetIngestionReason {
     RECEIPT_CONTRADICTION, PROVIDER_CONTENT_CONTRADICTION, REVISION_PARENT_UNRESOLVED,
     AMBIGUOUS_REVISION_ORDER, HISTORY_NOT_PERSISTED, NON_MARKET_BATCH, STORAGE_REJECTED,
     HISTORY_INCOMPLETE_OR_STALE,
+    /** A submitted receipt is available only after the evaluation cutoff: the whole batch is refused. */
+    EVIDENCE_AFTER_CUTOFF,
 }
 
 /** In-memory quarantine only. Never carries source text, an exception message or a credential. */

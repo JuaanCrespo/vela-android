@@ -26,11 +26,17 @@ class MarketDatasetIsolationTest {
         }
     }
     @Test fun `only dedicated storage and offline ingestion can consume domain and no execution coupling`() {
-        val storage = File(main, "com/vela/android/lab/core/marketdataset/storage")
-        val ingestion = File(main, "com/vela/android/lab/core/marketdataset/ingestion")
-        main.walkTopDown().filter { it.extension == "kt" && !it.toPath().startsWith(domain.toPath()) && !it.toPath().startsWith(storage.toPath()) && !it.toPath().startsWith(ingestion.toPath()) }.forEach {
+        // 3.a.5 adds the unwired offline collector and the pure quality package; one UI mapper may read reports.
+        val dataset = listOf("storage", "ingestion", "collector", "quality")
+            .map { File(main, "com/vela/android/lab/core/marketdataset/$it") }
+        val mapper = File(main, "com/vela/android/lab/ui/dashboard/VelaDataQualityPresentation.kt")
+        assertTrue(mapper.isFile)
+        main.walkTopDown().filter { file -> file.extension == "kt" && !file.toPath().startsWith(domain.toPath()) &&
+            dataset.none { file.toPath().startsWith(it.toPath()) } && file != mapper }.forEach {
             assertFalse(it.readText().contains("core.marketdataset"), "Unexpected runtime wiring: ${it.name}")
         }
+        val used = Regex("core\\.marketdataset\\.([A-Za-z.]+)").findAll(mapper.readText()).map { it.groupValues[1] }.toList()
+        assertTrue(used.isNotEmpty() && used.all { it.startsWith("quality.") }, used.toString())
     }
     @Test fun `operational Room remains v9 and no schema or migration introduced`() {
         val db = File(main, "com/vela/android/lab/db/room/VelaDatabase.kt")

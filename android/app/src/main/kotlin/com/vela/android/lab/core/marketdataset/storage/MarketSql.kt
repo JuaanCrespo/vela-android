@@ -15,7 +15,7 @@ enum class MarketStorageError {
     UNSUPPORTED_SCHEMA, INCOMPATIBLE_SCHEMA, WRONG_DATASET, SESSION_CONFLICT,
     SEQUENCE_GAP, RECEIPT_CONFLICT, PROVIDER_ID_CONFLICT, REVISION_CONFLICT,
     REVISION_PARENT, LINEAGE_CONFLICT, DATA_INTEGRITY_ERROR, SQL_BUSY, SQL_FAILURE, CLOSED,
-    HISTORY_NOT_PERSISTED, HISTORY_INCOMPLETE,
+    HISTORY_NOT_PERSISTED, HISTORY_INCOMPLETE, EVIDENCE_AFTER_CUTOFF,
 }
 
 class MarketStorageException(val code: MarketStorageError, val diagnostic: String = code.name) :
@@ -33,7 +33,8 @@ data class MarketAppendBatch(
 )
 data class MarketAppendResult(val insertedReceipts: Int, val retriedReceipts: Int, val insertedRevisions: Int, val retriedRevisions: Int)
 
-/** Optional bounded replay proof, checked under append's existing writer transaction, never a query/opening API. */
+/** Optional bounded replay proof, checked under append's existing writer transaction, never a query/opening API.
+ * A replay append refuses receipts or revisions available after the cutoff. priorEvidence may extend past it. */
 class MarketReplayContext(priorEvidence: List<RawMarketEventEnvelope>, val cutoff: MarketTimestamp,
     val schemaVersion: DatasetSchemaVersion, val canonicalizationVersion: CanonicalizationVersion) {
     init { require(priorEvidence.size <= 512) }

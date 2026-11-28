@@ -13,7 +13,11 @@ import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 
-/** No state reads, callbacks, effects or IO. Wrapping vertical content fits the existing scrollable Home. */
+/**
+ * Static summary plus the data quality section. No state reads, effects or IO. The app has no quality report
+ * to show: the offline collector is not wired, so the section receives none.
+ * Wrapping vertical content fits the existing scrollable Home.
+ */
 @Composable
 internal fun VelaStatusOverviewCard() {
     Card(modifier = Modifier.fillMaxWidth()) {
@@ -24,6 +28,7 @@ internal fun VelaStatusOverviewCard() {
             Text(VelaStatusOverviewContent.learning, style = MaterialTheme.typography.bodyMedium)
             Text(VelaStatusOverviewContent.next, style = MaterialTheme.typography.bodyMedium)
             Text(VelaStatusOverviewContent.advanced, style = MaterialTheme.typography.bodySmall)
+            VelaDataQualitySection(VelaDataQualityPresentation.from(null))
         }
     }
 }

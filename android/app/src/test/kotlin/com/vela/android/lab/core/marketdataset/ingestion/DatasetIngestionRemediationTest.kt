@@ -207,13 +207,14 @@ class DatasetIngestionRemediationTest {
     @Test fun `deferred persisted update cannot be omitted once its availability is visible`() {
         val sql = JdbcMarketConnection(temp.resolve("deferred.db"))
         MarketDatasetStore.open(sql, dataset).use { store ->
-            val initial = ingest.ingest(store, listOf(frame(bar()), frame(bar("u", "3"), receipt(1, 120))), emptyList(), stamp(60))
-            assertTrue(initial.committed); assertEquals(1, initial.deferred); assertEquals(1, initial.candidates.size)
+            // State written before 3.a.5-R1: the correction is stored but no revision accounts for it yet.
+            val initial = listOf(event(), event(bar("u", "3"), receipt(1, 120)))
+            assertEquals(1, legacyDeferredWrite(store, emptyList(), initial, stamp(60)).size)
             val last = frame(bar("u", "2"), receipt(2, 180))
-            val stale = ingest.ingest(store, listOf(last), initial.raw().take(1), stamp(180))
+            val stale = ingest.ingest(store, listOf(last), initial.take(1), stamp(180))
             assertFalse(stale.committed); assertEquals(MarketStorageError.HISTORY_INCOMPLETE, stale.storageError)
             assertEquals(2L, sql.count("raw_receipts")); assertEquals(1L, sql.count("canonical_revisions"))
-            val complete = ingest.ingest(store, listOf(last), initial.raw(), stamp(180))
+            val complete = ingest.ingest(store, listOf(last), initial, stamp(180))
             assertTrue(complete.committed); assertEquals(3, complete.candidates.size)
             assertEquals(listOf("2", "3", "2"), complete.candidates.map { it.close.toString() })
             assertTrue(store.verifyIntegrity().valid)
@@ -225,9 +226,13 @@ class DatasetIngestionRemediationTest {
         MarketDatasetStore.open(sql, dataset).use { store ->
             val context = receipt(1, 120).copy(receivedAt = stamp(120, 999_999_999), availableAt = stamp(120, 999_999_999))
             val update = frame(bar("u", "3"), context)
-            val initial = ingest.ingest(store, listOf(frame(bar()), update), emptyList(), stamp(120, 999_999_998))
-            assertTrue(initial.committed); assertEquals(1, initial.deferred)
-            val later = ingest.ingest(store, listOf(update), initial.raw().take(1), stamp(120, 999_999_999))
+            // One nanosecond before the correction is available it is refused, together with the rest of its batch.
+            val early = ingest.ingest(store, listOf(frame(bar()), update), emptyList(), stamp(120, 999_999_998))
+            assertFalse(early.committed); assertEquals(DatasetIngestionReason.EVIDENCE_AFTER_CUTOFF, early.quarantine.single().reason)
+            assertEquals(0L, sql.count("raw_receipts"))
+            val initial = ingest.ingest(store, listOf(frame(bar())), emptyList(), stamp(120, 999_999_998))
+            assertTrue(initial.committed)
+            val later = ingest.ingest(store, listOf(update), initial.raw(), stamp(120, 999_999_999))
             assertTrue(later.committed); assertEquals(2, later.candidates.size)
             val historical = ingest.ingest(store, listOf(frame(bar())), emptyList(), stamp(120, 999_999_998))
             assertEquals(listOf(initial.candidates.single()), historical.candidates)

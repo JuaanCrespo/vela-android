@@ -49,6 +49,11 @@ class MarketDatasetStore private constructor(private val sql: MarketSqlConnectio
         val sessions = batch.sessions.toList(); val receipts = batch.receipts.toList(); val revisions = batch.revisions.toList()
         return access {
             verifySchema()
+            // A replay append stores nothing its own cutoff cannot see. The one-argument entry point is unchanged.
+            replay?.let { context ->
+                demand(receipts.all { it.availableAt <= context.cutoff } && revisions.all { it.availableAt <= context.cutoff },
+                    MarketStorageError.EVIDENCE_AFTER_CUTOFF)
+            }
             replay?.priorEvidence?.forEach { demand(raw(it.ingestPosition) == it, MarketStorageError.HISTORY_NOT_PERSISTED) }
             val newBarKeys = if (replay == null) emptySet() else receipts.filter { raw(it.ingestPosition) == null }
                 .mapNotNull(::minuteIdentity).toSet()
@@ -95,10 +100,15 @@ class MarketDatasetStore private constructor(private val sql: MarketSqlConnectio
                 parent(bar)
                 demand(bar.revision.number == index.toLong() && byRevision[bar.revisionIdentity] == bar, MarketStorageError.HISTORY_INCOMPLETE)
             }
-            // Historical identical retries may read their prefix, but cannot add new evidence behind a committed head.
+            // Historical identical retries may read their prefix, but new evidence cannot be placed behind anything
+            // already stored for the minute: a committed head, or a later receipt that produced no revision. This
+            // cutoff would not validate the new receipt together with it.
             if (key in newBarKeys) {
-                demand(sql.query("SELECT revision_id FROM canonical_revisions WHERE logical_id=? AND dataset_schema_version=? AND canonical_version=? AND (available_sec>? OR (available_sec=? AND available_nano>?)) LIMIT 1",
+                val after = "(available_sec>? OR (available_sec=? AND available_nano>?))"
+                demand(sql.query("SELECT revision_id FROM canonical_revisions WHERE logical_id=? AND dataset_schema_version=? AND canonical_version=? AND $after LIMIT 1",
                     versions + cutoff).isEmpty(), MarketStorageError.HISTORY_INCOMPLETE)
+                demand(sql.query("SELECT session_id FROM raw_receipts WHERE provider=? AND feed=? AND source_class=? AND asset_class=? AND canonical_symbol=? AND provider_symbol=? AND event_sec=? AND event_nano=? AND event_type IN ('BAR','BAR_UPDATE') AND $after LIMIT 1",
+                    rawArguments + cutoff).isEmpty(), MarketStorageError.HISTORY_INCOMPLETE)
             }
         }
     }

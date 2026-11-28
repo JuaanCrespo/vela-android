@@ -10,13 +10,16 @@ class DatasetIngestionIsolationTest {
     private val root = File(main, "com/vela/android/lab/core/marketdataset/ingestion")
     @Test fun `new ingestion is explicit offline pure and has no operational consumers`() {
         val sources = root.walkTopDown().filter { it.extension == "kt" }.toList()
-        assertEquals(5, sources.size)
+        assertEquals(7, sources.size) // 3.a.4 sources plus the 3.a.5 writer contract and its store-backed writer.
         sources.forEach {
             val text = it.readText().replace("com.vela.android.lab.", "vela.")
             assertFalse(Regex("androidx?\\.|okhttp|retrofit|java\\.net|java\\.io|java\\.nio|db\\.room|data\\.paper|data\\.market|VelaLabApplication|WorkManager|AlarmManager|ViewModel").containsMatchIn(text), it.name)
             assertFalse(Regex("Instant\\.now|System\\.(currentTimeMillis|nanoTime)|UUID|Random|\\bDouble\\b|\\bFloat\\b|toDouble\\(|getDouble\\(|toEpochMilli|JSONObject|JSONArray|launch\\s*\\{|async\\s*\\{").containsMatchIn(text), it.name)
         }
-        main.walkTopDown().filter { it.extension == "kt" && !it.toPath().startsWith(root.toPath()) }.forEach {
+        // The only consumer is the unwired collector package; CollectorIsolationTest restricts what it may use.
+        val collector = File(main, "com/vela/android/lab/core/marketdataset/collector")
+        main.walkTopDown().filter { it.extension == "kt" && !it.toPath().startsWith(root.toPath()) &&
+            !it.toPath().startsWith(collector.toPath()) }.forEach {
             assertFalse(it.readText().contains("marketdataset.ingestion"), "Unexpected runtime consumer: ${it.name}")
         }
     }

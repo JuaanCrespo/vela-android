@@ -41,11 +41,21 @@ class OfflineDatasetBatchIngestorTest {
         assertEquals(first.candidates.single().contentFingerprint, second.candidates.last().revision.previousRevisionFingerprint)
         assertTrue(s.verifyIntegrity().valid)
     }
+    /** 3.a.5-R1 supersedes the deferred write: a receipt later than the cutoff is refused, not stored for later. */
     @Test fun `later correction does not leak into earlier cutoff and raw is retained`() = store().use { s ->
-        val result = ingestor.ingest(s, listOf(frame(bar()), frame(bar("u", "3"), receipt(1, 300))), emptyList(), stamp(180))
-        assertEquals(1, result.deferred); assertEquals(1, result.candidates.size)
-        assertEquals(MarketAppendResult(2, 0, 1, 0), result.appendResult)
-        assertNotNull(s.readReceipt(receipt(1).position))
+        val later = frame(bar("u", "3"), receipt(1, 300))
+        val refused = ingestor.ingest(s, listOf(frame(bar()), later), emptyList(), stamp(180))
+        assertFalse(refused.committed); assertEquals(DatasetIngestionReason.EVIDENCE_AFTER_CUTOFF, refused.quarantine.single().reason)
+        assertNull(s.readReceipt(receipt().position)); assertNull(s.readHighWater(IngestSessionId("A")))
+        val first = ingestor.ingest(s, listOf(frame(bar())), emptyList(), stamp(180))
+        val second = ingestor.ingest(s, listOf(later), first.parsed.filterIsInstance<DatasetParseOutcome.Market>().map { it.envelope },
+            stamp(300))
+        assertEquals(MarketAppendResult(1, 0, 1, 1), second.appendResult)
+        val correction = (second.parsed.single() as DatasetParseOutcome.Market).envelope
+        val historical = ingestor.ingest(s, listOf(frame(bar())), listOf(correction), stamp(180))
+        assertEquals(1, historical.deferred); assertEquals(first.candidates, historical.candidates)
+        assertEquals(MarketAppendResult(0, 1, 0, 1), historical.appendResult)
+        assertEquals(correction, s.readReceipt(receipt(1).position))
     }
     @Test fun `different duplicate receipt positions persist without doubling canonical volume`() = store().use { s ->
         val r = ingestor.ingest(s, listOf(frame(bar()), frame(bar(), receipt(1, 120))), emptyList(), stamp(120))

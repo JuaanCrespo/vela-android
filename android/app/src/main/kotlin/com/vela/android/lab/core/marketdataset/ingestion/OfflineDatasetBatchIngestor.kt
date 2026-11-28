@@ -14,6 +14,8 @@ class DatasetBatchResult(parsed: List<DatasetParseOutcome>, candidates: List<Can
 
 /** Synchronous, all-or-nothing boundary. The caller explicitly opens/closes its separate store.
  * priorEvidence is a bounded complete causal prefix for the logical bars being replayed.
+ * Every submitted receipt must be available at the cutoff, so nothing is stored that this evaluation did not
+ * validate. Supplied history may extend past the cutoff; replay excludes that part.
  * No queue, clock, background writer, automatic retry, transport or application wiring.
  */
 class OfflineDatasetBatchIngestor(private val config: DatasetAdapterConfig) {
@@ -33,6 +35,14 @@ class OfflineDatasetBatchIngestor(private val config: DatasetAdapterConfig) {
         if (quarantine.isNotEmpty()) return DatasetBatchResult(parsed, emptyList(), quarantine, null)
         val receipts = parsed.filterIsInstance<DatasetParseOutcome.Market>().map { it.envelope }
         if (receipts.isEmpty()) return DatasetBatchResult(parsed, emptyList(), listOf(batchIssue(DatasetIngestionReason.NON_MARKET_BATCH)), null)
+        // Refused before any storage access: the cutoff is never moved and no receipt is dropped to save the rest.
+        val later = receipts.filter { it.availableAt > cutoff }
+        if (later.isNotEmpty()) {
+            return DatasetBatchResult(parsed, emptyList(), later.map {
+                DatasetIngestionDiagnostic(DatasetIngestionReason.EVIDENCE_AFTER_CUTOFF, it.contentFingerprint, null,
+                    it.ingestPosition, config.parserVersion, config.source)
+            }, null)
+        }
         val history = priorEvidence.toList()
         val canonical = MinuteBarCanonicalizer(config).canonicalize(history + receipts, cutoff)
         if (canonical.quarantine.isNotEmpty()) return DatasetBatchResult(parsed, emptyList(), canonical.quarantine, null, deferred = canonical.deferred)
@@ -46,6 +56,7 @@ class OfflineDatasetBatchIngestor(private val config: DatasetAdapterConfig) {
             val reason = when (failure.code) {
                 MarketStorageError.HISTORY_NOT_PERSISTED -> DatasetIngestionReason.HISTORY_NOT_PERSISTED
                 MarketStorageError.HISTORY_INCOMPLETE -> DatasetIngestionReason.HISTORY_INCOMPLETE_OR_STALE
+                MarketStorageError.EVIDENCE_AFTER_CUTOFF -> DatasetIngestionReason.EVIDENCE_AFTER_CUTOFF
                 else -> DatasetIngestionReason.STORAGE_REJECTED
             }
             DatasetBatchResult(parsed, canonical.bars, listOf(batchIssue(reason)), null, failure.code, canonical.deferred)
