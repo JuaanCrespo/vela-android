@@ -43,10 +43,15 @@ class MarketDatasetStore private constructor(private val sql: MarketSqlConnectio
         catch (_: IllegalArgumentException) { throw MarketStorageException(MarketStorageError.DATA_INTEGRITY_ERROR, "DOMAIN_REHYDRATION") }
         catch (_: Exception) { throw MarketStorageException(MarketStorageError.SQL_FAILURE) }
     }
-    fun append(batch: MarketAppendBatch): MarketAppendResult {
+    // Keep the published one-argument entry point and its low-level storage semantics intact.
+    fun append(batch: MarketAppendBatch): MarketAppendResult = append(batch, null)
+    fun append(batch: MarketAppendBatch, replay: MarketReplayContext?): MarketAppendResult {
         val sessions = batch.sessions.toList(); val receipts = batch.receipts.toList(); val revisions = batch.revisions.toList()
         return access {
             verifySchema()
+            replay?.priorEvidence?.forEach { demand(raw(it.ingestPosition) == it, MarketStorageError.HISTORY_NOT_PERSISTED) }
+            val newBarKeys = if (replay == null) emptySet() else receipts.filter { raw(it.ingestPosition) == null }
+                .mapNotNull(::minuteIdentity).toSet()
             sessions.forEach(::register)
             val requiredSessions = (sessions.map { it.session } + receipts.map { it.ingestPosition.session }).toSet()
             val affectedSessions = requiredSessions + revisions.flatMap { it.evidence.references.map { reference -> reference.ingestPosition.session } }
@@ -55,7 +60,46 @@ class MarketDatasetStore private constructor(private val sql: MarketSqlConnectio
             var insertedRaw = 0; var retryRaw = 0; var insertedBars = 0; var retryBars = 0
             receipts.forEach { if (appendReceipt(it)) insertedRaw++ else retryRaw++ }
             revisions.forEach { if (appendRevision(it)) insertedBars++ else retryBars++ }
+            // Checked before COMMIT, in the same reserved writer transaction. Failure rolls back ALL counters/writes.
+            replay?.let { verifyReplay(it, receipts, revisions, newBarKeys) }
             MarketAppendResult(insertedRaw, retryRaw, insertedBars, retryBars)
+        }
+    }
+    private fun minuteIdentity(event: RawMarketEventEnvelope): LogicalBarIdentity? =
+        if (event.payload is RawMarketPayload.Bar && BarInterval.ONE_MINUTE.isBoundary(event.eventTime))
+            LogicalBarIdentity(event.instrument, event.source, BarInterval.ONE_MINUTE, event.eventTime) else null
+
+    /** Read-only coverage queries: caller existence is not proof of complete cross-session history. */
+    private fun verifyReplay(replay: MarketReplayContext, receipts: List<RawMarketEventEnvelope>,
+        revisions: List<CanonicalMarketBar>, newBarKeys: Set<LogicalBarIdentity>) {
+        val evidence = replay.priorEvidence + receipts
+        demand(evidence.size <= 512 && revisions.size <= 512, MarketStorageError.HISTORY_INCOMPLETE)
+        val byPosition = evidence.associateBy { it.ingestPosition }
+        val byRevision = revisions.associateBy { it.revisionIdentity }
+        val cutoff = listOf(replay.cutoff.epochSecond.toString(), replay.cutoff.epochSecond.toString(), replay.cutoff.nanoAdjustment.toString())
+        val visible = "(available_sec<? OR (available_sec=? AND available_nano<=?))"
+        for (key in evidence.mapNotNull(::minuteIdentity).distinct().sortedBy { it.canonicalText() }) {
+            val rawArguments = listOf(key.source.provider.code, key.source.feed.code, key.source.sourceClass.name,
+                key.instrument.assetClass.name, key.instrument.canonicalSymbol.value, key.instrument.providerSymbol.value,
+                key.startTime.epochSecond.toString(), key.startTime.nanoAdjustment.toString())
+            // Include every relevant raw bar, even duplicates and previously deferred corrections without a revision.
+            val storedRaw = sql.query("SELECT * FROM raw_receipts WHERE provider=? AND feed=? AND source_class=? AND asset_class=? AND canonical_symbol=? AND provider_symbol=? AND event_sec=? AND event_nano=? AND event_type IN ('BAR','BAR_UPDATE') AND $visible ORDER BY session_id,sequence LIMIT ?",
+                rawArguments + cutoff + (byPosition.size + 1).toString())
+            demand(storedRaw.all { row -> val event = MarketRowCodec.raw(row); byPosition[event.ingestPosition] == event },
+                MarketStorageError.HISTORY_INCOMPLETE)
+            val versions = listOf(key.fingerprint.hex, replay.schemaVersion.value.toString(), replay.canonicalizationVersion.value.toString())
+            val storedBars = sql.query("SELECT * FROM canonical_revisions WHERE logical_id=? AND dataset_schema_version=? AND canonical_version=? AND $visible ORDER BY revision_number LIMIT ?",
+                versions + cutoff + (byRevision.size + 1).toString())
+            storedBars.forEachIndexed { index, row ->
+                val bar = decodeBar(row)
+                parent(bar)
+                demand(bar.revision.number == index.toLong() && byRevision[bar.revisionIdentity] == bar, MarketStorageError.HISTORY_INCOMPLETE)
+            }
+            // Historical identical retries may read their prefix, but cannot add new evidence behind a committed head.
+            if (key in newBarKeys) {
+                demand(sql.query("SELECT revision_id FROM canonical_revisions WHERE logical_id=? AND dataset_schema_version=? AND canonical_version=? AND (available_sec>? OR (available_sec=? AND available_nano>?)) LIMIT 1",
+                    versions + cutoff).isEmpty(), MarketStorageError.HISTORY_INCOMPLETE)
+            }
         }
     }
     private fun register(registration: IngestSessionRegistration) {

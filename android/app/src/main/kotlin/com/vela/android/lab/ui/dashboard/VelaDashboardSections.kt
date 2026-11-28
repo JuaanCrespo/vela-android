@@ -191,6 +191,7 @@ private fun HomeSection(
             trailingPill = data.dashboard.modeLabel,
             tone = VelaPillTone.Safe,
         )
+        VelaStatusOverviewCard()
         val selectedSymbol = selectedSymbol(data)
         val tick = data.ticks?.perSymbol?.get(selectedSymbol)
         val symbolHistory = data.history?.perSymbol?.get(selectedSymbol)

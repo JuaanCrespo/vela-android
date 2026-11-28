@@ -15,6 +15,7 @@ enum class MarketStorageError {
     UNSUPPORTED_SCHEMA, INCOMPATIBLE_SCHEMA, WRONG_DATASET, SESSION_CONFLICT,
     SEQUENCE_GAP, RECEIPT_CONFLICT, PROVIDER_ID_CONFLICT, REVISION_CONFLICT,
     REVISION_PARENT, LINEAGE_CONFLICT, DATA_INTEGRITY_ERROR, SQL_BUSY, SQL_FAILURE, CLOSED,
+    HISTORY_NOT_PERSISTED, HISTORY_INCOMPLETE,
 }
 
 class MarketStorageException(val code: MarketStorageError, val diagnostic: String = code.name) :
@@ -31,6 +32,14 @@ data class MarketAppendBatch(
     val revisions: List<CanonicalMarketBar> = emptyList(),
 )
 data class MarketAppendResult(val insertedReceipts: Int, val retriedReceipts: Int, val insertedRevisions: Int, val retriedRevisions: Int)
+
+/** Optional bounded replay proof, checked under append's existing writer transaction, never a query/opening API. */
+class MarketReplayContext(priorEvidence: List<RawMarketEventEnvelope>, val cutoff: MarketTimestamp,
+    val schemaVersion: DatasetSchemaVersion, val canonicalizationVersion: CanonicalizationVersion) {
+    init { require(priorEvidence.size <= 512) }
+    val priorEvidence: List<RawMarketEventEnvelope> = frozenList(priorEvidence)
+}
+
 data class MarketIntegrityIssue(val reason: String)
 class MarketIntegrityReport(issues: Collection<MarketIntegrityIssue>) {
     val issues: List<MarketIntegrityIssue> = Collections.unmodifiableList(issues.distinct().sortedBy { it.reason })
