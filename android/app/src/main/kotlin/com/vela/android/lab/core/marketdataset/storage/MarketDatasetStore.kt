@@ -38,13 +38,28 @@ class MarketDatasetStore private constructor(private val sql: MarketSqlConnectio
     }
     private fun <T> access(block: () -> T): T = synchronized(sql) {
         demand(!closed, MarketStorageError.CLOSED)
-        try { sql.transaction(block) }
-        catch (failure: MarketStorageException) { throw failure }
-        catch (_: IllegalArgumentException) { throw MarketStorageException(MarketStorageError.DATA_INTEGRITY_ERROR, "DOMAIN_REHYDRATION") }
-        catch (_: Exception) { throw MarketStorageException(MarketStorageError.SQL_FAILURE) }
+        // Set once every statement has run: a failure after that point cannot prove the transaction was not committed.
+        var ran = false
+        try { sql.transaction { block().also { ran = true } } }
+        catch (failure: MarketStorageException) {
+            throw if (ran) MarketStorageException(failure.code, failure.diagnostic, commitUncertain = true) else failure
+        }
+        catch (_: IllegalArgumentException) { throw MarketStorageException(MarketStorageError.DATA_INTEGRITY_ERROR, "DOMAIN_REHYDRATION", ran) }
+        catch (_: Exception) { throw MarketStorageException(MarketStorageError.SQL_FAILURE, commitUncertain = ran) }
     }
+    /**
+     * Low-level storage append: structure, identity, sequence, predecessor chain and lineage only. It does not derive
+     * canonical values, check history or judge the evidence.
+     */
     // Keep the published one-argument entry point and its low-level storage semantics intact.
     fun append(batch: MarketAppendBatch): MarketAppendResult = append(batch, null)
+
+    /**
+     * The same low-level append which, with a replay context, also refuses evidence later than its cutoff and
+     * incomplete coverage of what is stored. It still does not verify that the supplied revisions are derived from
+     * valid evidence: that is OfflineDatasetBatchIngestor, the only validated write path. Contradictory evidence
+     * given to this method directly can be stored, and only a semantic replay detects it.
+     */
     fun append(batch: MarketAppendBatch, replay: MarketReplayContext?): MarketAppendResult {
         val sessions = batch.sessions.toList(); val receipts = batch.receipts.toList(); val revisions = batch.revisions.toList()
         return access {

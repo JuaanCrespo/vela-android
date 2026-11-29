@@ -154,19 +154,25 @@ class CollectorIngestionIntegrationTest {
         val rig = rig()
         val session = rig.collector.active()
         session.feed(minuteBar(0), 100)
+        // Same availability, earlier receipt clock: it would replace the committed representative.
+        assertEquals(QualityReason.LATE_EVIDENCE_WOULD_REWRITE_COMMITTED,
+            session.feed(minuteBar(0), received = 30, available = 100).reason)
         assertNotNull(session.feed(minuteBar(0), 110).firstSequence)
-        assertEquals(QualityReason.LATE_EVIDENCE_WOULD_REWRITE_COMMITTED, session.feed(minuteBar(0), 30).reason)
         session.feed(minuteBar(0, "3", "u"), 120)
         val committed = rig.revisions()
+        assertEquals(QualityReason.AMBIGUOUS_REVISION_ORDER, session.feed(minuteBar(0, "2.5", "u"), 120).reason)
         assertEquals(QualityReason.ORIGINAL_REDELIVERED_AFTER_CORRECTION, session.feed(minuteBar(0), 130).reason)
         assertEquals(QualityReason.CONTRADICTORY_PROVIDER_CONTENT, session.feed(minuteBar(0, "2.5"), 140).reason)
         assertEquals(QualityReason.UNRESOLVED_PARENT, session.feed(minuteBar(1, "3", "u"), 150).reason)
-        assertEquals(QualityReason.AMBIGUOUS_REVISION_ORDER, session.feed(minuteBar(0, "2.5", "u"), 120).reason)
+        // Earlier than the committed availability of 120; refused input after that never moved it.
+        assertEquals(QualityReason.AVAILABILITY_CLOCK_REGRESSION,
+            session.feed(minuteBar(0, "2.5", "u"), received = 150, available = 110).reason)
         assertEquals(committed, rig.revisions()); assertEquals(2L, rig.water("S1"))
         val report = session.qualityReport(stamp(150))
         assertEquals(DatasetQualityStatus.DEGRADED, report.status)
         assertEquals(1L, report.persisted!!.duplicateBarReceipts); assertEquals(1L, report.persisted!!.lateUpdates)
-        assertEquals(5L, report.observed!!.unresolvedRevisionFrames); assertEquals(2L, report.observed!!.clockRegressions)
+        assertEquals(5L, report.observed!!.unresolvedRevisionFrames); assertEquals(1L, report.observed!!.clockRegressions)
+        assertEquals(1L, report.observed!!.availabilityRegressions)
         assertTrue(rig.store.verifyIntegrity().valid)
     }
 
@@ -264,8 +270,11 @@ class CollectorIngestionIntegrationTest {
         val report = session.qualityReport(stamp(120))
         assertEquals(DatasetQualityStatus.UNKNOWN, report.status); assertNull(report.persisted)
         assertEquals(DatasetQualityStatus.PARTIAL, session.qualityReport(stamp(60)).status)
-        assertEquals(CollectorStart.Rejected(CollectorStartRejection.STORAGE_UNAVAILABLE),
+        // The unconfirmed outcome blocks the collector whatever the store would now answer.
+        assertEquals(CollectorStart.Rejected(CollectorStartRejection.RECONCILIATION_REQUIRED),
             rig.collector.start(request("S2"), stamp(130)))
+        assertEquals(CollectorStart.Rejected(CollectorStartRejection.STORAGE_UNAVAILABLE),
+            OfflineMarketCollector(StoreBackedEvidenceWriter(rig.store, iexConfig)).start(request("S2"), stamp(130)))
     }
 
     @Test fun `reopen keeps durable evidence refuses used identities and fails closed without remembered history`() {
@@ -334,9 +343,14 @@ class CollectorIngestionIntegrationTest {
         val atEighteen = session.qualityReport(stamp(180))
         assertEquals(DatasetQualityStatus.PARTIAL, atSixty.status); assertEquals(1L, atSixty.persisted!!.receipts)
         assertEquals(listOf(GapCause.CONNECTION_INTERRUPTION_NEARBY), atEighteen.coverage.single().missing.single().causes)
+        val captured = session.observationBoundary()
         session.feed(minuteBar(1), 240); session.feed(minuteBar(0, "3", "u"), 250); session.stop(stamp(260))
-        assertEquals(atSixty, session.qualityReport(stamp(60)))
-        assertEquals(atEighteen, session.qualityReport(stamp(180)))
+        assertEquals(atSixty, session.qualityReport(stamp(60), captured))
+        assertEquals(atEighteen, session.qualityReport(stamp(180), captured))
+        // While claimed times agree with the observed order, a later boundary differs only in its own position.
+        fun content(report: DatasetQualityReport) = report.copy(observationBoundary = null)
+        assertEquals(content(atSixty), content(session.qualityReport(stamp(60))))
+        assertEquals(content(atEighteen), content(session.qualityReport(stamp(180))))
         val final = session.qualityReport(stamp(260))
         assertEquals(DatasetQualityStatus.DEGRADED, final.status, "recovery never erases the interruption")
         assertTrue(final.coverage.single().missing.isEmpty())

@@ -210,7 +210,10 @@ class OfflineCollectorSessionTest {
         writer.rejection = rejection
         session.offer(input("market:2", 70)); session.offer(input("market", 80))
         val refused = session.processNext()!!
-        assertEquals(CollectorFrameDisposition.REJECTED, refused.disposition); assertNull(refused.firstSequence)
+        // An unknown outcome is not a rejection: it has its own disposition and count.
+        assertEquals(if (rejection == EvidenceRejection.PERSISTENCE_UNCONFIRMED) CollectorFrameDisposition.UNCONFIRMED
+            else CollectorFrameDisposition.REJECTED, refused.disposition)
+        assertNull(refused.firstSequence)
         assertEquals(0, refused.receipts)
         val expected = if (rejection == EvidenceRejection.INVALID_INPUT) QualityReason.INVALID_FIELD
             else QualityReason.valueOf(rejection.name)
@@ -320,11 +323,12 @@ class OfflineCollectorSessionTest {
 
     @Test fun `receipt clock regression is diagnosed without reordering`() {
         val session = collector.active()
-        session.offer(input("market", 100)); session.offer(input("market", 90)); session.offer(input("market", 95))
+        session.offer(input("market", 100)); session.offer(input("market", 90, 100)); session.offer(input("market", 95, 101))
         assertEquals(listOf(0L, 1L, 2L), session.drain().map { it.ordinal })
         assertEquals(listOf(QualityReason.CLOCK_REGRESSION, QualityReason.CLOCK_REGRESSION),
             session.snapshot().diagnostics.map { it.reason })
-        val report = session.qualityReport(stamp(100))
+        val report = session.qualityReport(stamp(101))
+        assertEquals(0L, report.observed!!.availabilityRegressions)
         assertEquals(2L, report.observed!!.clockRegressions); assertEquals(DatasetQualityStatus.DEGRADED, report.status)
     }
 

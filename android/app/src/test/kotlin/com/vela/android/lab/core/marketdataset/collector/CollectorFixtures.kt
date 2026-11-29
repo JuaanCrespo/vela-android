@@ -30,7 +30,7 @@ internal fun OfflineCollectorSession.assertBalanced() {
     val snapshot = snapshot()
     with(snapshot.counters) {
         assertEquals(offered, committedFrames + controlFrames + rejectedFrames + overflowFrames + discardedFrames +
-            outsideCollectionFrames + snapshot.pendingFrames)
+            outsideCollectionFrames + reconciliationFrames + unconfirmedFrames + snapshot.pendingFrames)
     }
 }
 
@@ -41,6 +41,7 @@ internal class FakeEvidenceWriter(override val config: DatasetAdapterConfig = ie
     var failInspect = false
     var failWrite = false
     var acknowledgementShift = 0L
+    var stateChange: EvidenceWriteResult.StateChanged? = null
     val writes = mutableListOf<IngestPosition>()
 
     private fun count(text: String) = text.substringAfter(':', "1").toInt()
@@ -64,6 +65,7 @@ internal class FakeEvidenceWriter(override val config: DatasetAdapterConfig = ie
         receivedAt: MarketTimestamp, availableAt: MarketTimestamp): EvidenceWriteResult {
         check(!failWrite)
         writes += IngestPosition(session, firstSequence)
+        stateChange?.let { return it }
         rejection?.let { return EvidenceWriteResult.Rejected(it) }
         return EvidenceWriteResult.Committed(List(count(text)) {
             AcknowledgedReceipt(IngestPosition(session, IngestSequence(firstSequence.value + it + acknowledgementShift)), "SPY",

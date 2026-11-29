@@ -75,10 +75,12 @@ class StoreBackedEvidenceWriterTest {
         }
     }
 
+    /** 3.a.6 refuses earlier availability outright; the rewrite refusal is reached by an earlier receipt clock. */
     @Test fun `V2 late duplicate with earlier availability keeps the committed revision and is refused`() {
         committed(write(bar(), 60))
         val committedRevision = revisions()
-        refused(EvidenceRejection.LATE_EVIDENCE_WOULD_REWRITE_COMMITTED) { write(bar(), 30, session = "LATE") }
+        refused(EvidenceRejection.AVAILABILITY_CLOCK_REGRESSION) { write(bar(), 30, session = "LATE") }
+        refused(EvidenceRejection.LATE_EVIDENCE_WOULD_REWRITE_COMMITTED) { write(bar(), 60, session = "LATE", received = 30) }
         assertEquals(committedRevision, revisions())
         assertNull(store.readHighWater(IngestSessionId("LATE")))
     }
@@ -95,8 +97,10 @@ class StoreBackedEvidenceWriterTest {
     @Test fun `V2 late correction behind a committed head is refused without rewriting it`() {
         committed(write(bar(), 60)); committed(write(bar("u", "3"), 120))
         val committedRevisions = revisions()
-        refused(EvidenceRejection.LATE_EVIDENCE_WOULD_REWRITE_COMMITTED) { write(bar("u", "2.5"), 90, session = "LATE") }
-        refused(EvidenceRejection.LATE_EVIDENCE_WOULD_REWRITE_COMMITTED) { write(bar("u", "3"), 90, session = "LATE") }
+        refused(EvidenceRejection.AVAILABILITY_CLOCK_REGRESSION) { write(bar("u", "2.5"), 90, session = "LATE") }
+        refused(EvidenceRejection.LATE_EVIDENCE_WOULD_REWRITE_COMMITTED) {
+            write(bar("u", "3"), 120, session = "LATE", received = 90)
+        }
         assertEquals(committedRevisions, revisions())
     }
 
@@ -133,7 +137,8 @@ class StoreBackedEvidenceWriterTest {
 
     @Test fun `V3 clock regressed update ordered before its original is reported as such`() {
         committed(write(bar(), 60))
-        refused(EvidenceRejection.UPDATE_ORDERED_BEFORE_ORIGINAL) { write(bar("u", "3"), 30) }
+        refused(EvidenceRejection.UPDATE_ORDERED_BEFORE_ORIGINAL) { write(bar("u"), 60, received = 30) }
+        refused(EvidenceRejection.AVAILABILITY_CLOCK_REGRESSION) { write(bar("u", "3"), 30) }
     }
 
     @Test fun `V3 equal availability with different values is ambiguous in either order`() {
@@ -166,13 +171,53 @@ class StoreBackedEvidenceWriterTest {
 
     @Test fun `writer never defers evidence so nothing is stored without canonical validation`() {
         committed(write(bar(), 120))
-        // A later receipt with a lower availability still replays against all remembered evidence.
-        refused(EvidenceRejection.UPDATE_ORDERED_BEFORE_ORIGINAL) { write(bar("u", "3"), 60) }
+        // A receipt ordered before the remembered one still replays against all remembered evidence.
+        refused(EvidenceRejection.UPDATE_ORDERED_BEFORE_ORIGINAL) { write(bar("u"), 120, received = 60) }
         refused(EvidenceRejection.CONTRADICTORY_PROVIDER_CONTENT) { write(bar(close = "3"), 600) }
-        // With a cutoff at the update's own availability the later duplicate would be hidden and the update
-        // accepted, leaving stored evidence that no longer replays.
+        // An update behind a later duplicate could leave evidence that no longer replays; since 3.a.6 its earlier
+        // availability is refused before it reaches the ingestor.
         committed(write(bar(), 600))
-        refused(EvidenceRejection.CONTRADICTORY_PROVIDER_CONTENT) { write(bar("u", "3"), 300) }
+        refused(EvidenceRejection.AVAILABILITY_CLOCK_REGRESSION) { write(bar("u", "3"), 300) }
+    }
+
+    @Test fun `M1 the availability clock may repeat but never go back for any new evidence or session`() {
+        committed(write(quote(), 120))
+        refused(EvidenceRejection.AVAILABILITY_CLOCK_REGRESSION) { write(quote(), 119) }
+        refused(EvidenceRejection.AVAILABILITY_CLOCK_REGRESSION) { write(bar(time = "1970-01-01T00:01:00Z"), 119) }
+        refused(EvidenceRejection.AVAILABILITY_CLOCK_REGRESSION) { write(bar(), 119, session = "OTHER") }
+        // Equality is allowed, and an older event time is ordinary out of order data.
+        committed(write(bar(time = "1970-01-01T00:01:00Z"), 120))
+        committed(write(bar(), 120, session = "OTHER"))
+        assertEquals(3L, sql.count("raw_receipts"))
+    }
+
+    @Test fun `M1 the writer guarantee is in memory and does not cover another writer`() {
+        committed(write(bar(), 600))
+        writer = StoreBackedEvidenceWriter(store, iexConfig)
+        // A new writer accepts an earlier availability for another minute: cross writer order stays unproven.
+        committed(write(bar(time = "1970-01-01T00:01:00Z"), 120, session = "NEW"))
+    }
+
+    @Test fun `L3 a retry that materializes a missing revision is a state change not an unchanged retry`() {
+        val late = event(bar(), receipt(0, 120, session = "B"))
+        legacyDeferredWrite(store, emptyList(), listOf(late), stamp(60))
+        assertEquals(1L, sql.count("raw_receipts")); assertEquals(0L, sql.count("canonical_revisions"))
+        fun retry() = writer.write(IngestSessionId("B"), IngestSequence(0), 0, bar(), stamp(120), stamp(120))
+        assertEquals(EvidenceWriteResult.StateChanged(0, 1), retry())
+        assertEquals(1L, sql.count("canonical_revisions")); assertTrue(store.verifyIntegrity().valid)
+        // A state change blocks this writer. Another instance still classifies the unchanged retry as one.
+        refused(EvidenceRejection.RECONCILIATION_PENDING) { retry() }
+        writer = StoreBackedEvidenceWriter(store, iexConfig)
+        refused(EvidenceRejection.IDENTICAL_RECEIPT_RETRY) { retry() }
+    }
+
+    @Test fun `L3 a partly new batch is reported as the change it committed`() {
+        committed(write(quote(), 60))
+        val other = StoreBackedEvidenceWriter(store, iexConfig)
+        val result = other.write(IngestSessionId("B"), IngestSequence(0), 0, "[${quote()},${quote("0.2", "0.3")}]",
+            stamp(60), stamp(60))
+        assertEquals(EvidenceWriteResult.StateChanged(1, 0), result)
+        assertEquals(2L, sql.count("raw_receipts")); assertEquals(IngestSequence(1), store.readHighWater(IngestSessionId("B")))
     }
 
     @Test fun `ingestion refuses evidence later than its cutoff so nothing unvalidated is stored`() {
@@ -242,6 +287,7 @@ class StoreBackedEvidenceWriterTest {
         refused(EvidenceRejection.STORAGE_FAILURE) { write(bar(), 60) }
         sql.failAfterSql = null
         store.close()
-        assertEquals(EvidenceWriteResult.Rejected(EvidenceRejection.PERSISTENCE_UNCONFIRMED), write(bar(), 60))
+        assertEquals(EvidenceWriteResult.Unconfirmed, write(bar(), 60))
+        assertEquals(EvidenceWriteResult.Rejected(EvidenceRejection.RECONCILIATION_PENDING), write(bar(), 60))
     }
 }

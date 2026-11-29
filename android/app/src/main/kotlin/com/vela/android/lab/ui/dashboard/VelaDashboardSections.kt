@@ -316,7 +316,7 @@ private fun MarketSection(
     var advancedExpanded by rememberSaveable {
         mutableStateOf(data.preferences.preferences.advancedDiagnostics)
     }
-    ScreenColumn(contentPadding, data.preferences.preferences.density) {
+    ScreenColumn(contentPadding, data.preferences.preferences.density, imeAware = true) {
         VelaSectionHeader(
             title = "Mercado",
             subtitle = "IEX read-only, watchlist y senales existentes",
@@ -356,6 +356,11 @@ private fun MarketSection(
                 onRemove = actions.watchlistRemove,
             )
         }
+        // UX-03: no application reader exists yet, so there is no outcome and no query callback.
+        VelaMarketHistorySection(
+            present = { from, to -> VelaMarketHistoryPresentation.model(from, to, outcome = null, readerConnected = false) },
+            onQuery = null,
+        )
         OutlinedButton(
             onClick = { advancedExpanded = !advancedExpanded },
             modifier = Modifier.fillMaxWidth(),

@@ -29,8 +29,11 @@ class CollectorRandomizedInvariantTest {
                 var sessions = 0
                 var session = collector.active(request("R${sessions++}"))
                 var clock = 120L
+                var offered = 60L
+                var echo: Pair<String, Long>? = null
                 repeat(30) { step ->
-                    clock += random.nextLong(0, 40)
+                    // The availability clock sometimes repeats, which is allowed and creates ties.
+                    clock += if (random.nextInt(4) == 0) 0L else random.nextLong(1, 40)
                     val context = "seed=$seed step=$step"
                     if (random.nextInt(12) == 0) {
                         session.stop(stamp(clock))
@@ -47,9 +50,19 @@ class CollectorRandomizedInvariantTest {
                         1 -> """{"T":"subscription"}"""
                         else -> if (elements.size == 1) elements.single() else elements.joinToString(",", "[", "]")
                     }
-                    val late = if (random.nextInt(6) == 0) random.nextLong(0, 90) else 0L
+                    // A late receipt clock is accepted when canonical order allows it; a late availability never is.
+                    val late = if (random.nextInt(4) == 0) random.nextLong(0, 90) else 0L
+                    val regressed = if (random.nextInt(10) == 0) random.nextLong(1, 90) else 0L
+                    // Resending the last committed frame at the same availability with an earlier receipt clock
+                    // is the only remaining way to ask the writer to replace a committed representative.
+                    val tie = echo?.takeIf { it.second == offered && random.nextInt(3) == 0 }
+                    val text = tie?.first ?: frame
+                    val available = tie?.second ?: maxOf(60L, clock - regressed)
+                    val received = maxOf(0L, available - if (tie != null) 1L + random.nextLong(0, 30) else late)
                     val before = MarketDatasetSchema.tables.keys.associateWith { sql.query("SELECT * FROM $it") }
-                    val result = session.feed(frame, maxOf(60L, clock - late))
+                    val result = session.feed(text, received, available)
+                    offered = maxOf(offered, available)
+                    if (result.disposition == CollectorFrameDisposition.COMMITTED) echo = text to available
                     when (result.disposition) {
                         CollectorFrameDisposition.COMMITTED -> committed++
                         else -> {
@@ -77,7 +90,8 @@ class CollectorRandomizedInvariantTest {
         assertTrue(refusals.keys.containsAll(listOf(QualityReason.UNREADABLE_FRAME, QualityReason.UNRESOLVED_PARENT,
             QualityReason.AMBIGUOUS_REVISION_ORDER, QualityReason.CONTRADICTORY_PROVIDER_CONTENT,
             QualityReason.ORIGINAL_REDELIVERED_AFTER_CORRECTION, QualityReason.SUPERSEDED_UPDATE_REDELIVERED,
-            QualityReason.LATE_EVIDENCE_WOULD_REWRITE_COMMITTED)), refusals.keys.toString())
+            QualityReason.LATE_EVIDENCE_WOULD_REWRITE_COMMITTED, QualityReason.AVAILABILITY_CLOCK_REGRESSION)),
+            refusals.keys.toString())
     }
 
     private fun assertReplayMatches(sql: JdbcMarketConnection, store: MarketDatasetStore, minute: Long, context: String) {

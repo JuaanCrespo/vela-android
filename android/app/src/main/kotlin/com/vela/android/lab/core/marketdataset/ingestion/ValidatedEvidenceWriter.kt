@@ -14,7 +14,11 @@ class FrameInspection(elements: List<InspectedElement>, val unreadable: DatasetI
     val elements: List<InspectedElement> = frozenList(elements)
 }
 
-enum class SessionAvailability { UNUSED, ALREADY_PERSISTED, UNAVAILABLE }
+enum class SessionAvailability {
+    UNUSED, ALREADY_PERSISTED, UNAVAILABLE,
+    /** The writer is blocked: an earlier outcome is unconfirmed or storage changed unasked. */
+    RECONCILIATION_REQUIRED,
+}
 
 enum class AcknowledgedKind {
     /** First committed revision of a minute. */
@@ -43,6 +47,8 @@ enum class EvidenceRejection(val endsSession: Boolean = false) {
     LATE_EVIDENCE_WOULD_REWRITE_COMMITTED,
     AMBIGUOUS_CROSS_SESSION_ORDER,
     BAR_HISTORY_CAPACITY,
+    /** New evidence declares an availability earlier than evidence this writer already committed. */
+    AVAILABILITY_CLOCK_REGRESSION,
     HISTORY_NOT_PROVABLE,
     PROVIDER_ID_CONFLICT,
     STORAGE_BUSY,
@@ -53,25 +59,60 @@ enum class EvidenceRejection(val endsSession: Boolean = false) {
     EVIDENCE_AFTER_CUTOFF(true),
     STORAGE_INTEGRITY(true),
     STORAGE_FAILURE(true),
+    /** The outcome is unknown. A writer that returns Unconfirmed does not use this value. */
     PERSISTENCE_UNCONFIRMED(true),
+    /** Refused without touching storage: an earlier outcome is unconfirmed or needs reconciliation. */
+    RECONCILIATION_PENDING(true),
+}
+
+/** What is known about durable storage after a write. Unknown is never a rollback. */
+enum class PersistenceOutcome {
+    CONFIRMED_COMMIT,
+    /** Something was committed that was not asked for. Known to have changed, not an acknowledgement. */
+    CONFIRMED_STATE_CHANGE,
+    /** Nothing of this write is stored: refused, rolled back, or an identical retry that inserted nothing. */
+    CONFIRMED_ROLLBACK_OR_REJECTION,
+    UNKNOWN_PERSISTENCE_OUTCOME,
 }
 
 sealed class EvidenceWriteResult {
+    abstract val outcome: PersistenceOutcome
+
     /** The only successful acknowledgement: every element of the frame is durably committed. */
     class Committed(receipts: List<AcknowledgedReceipt>) : EvidenceWriteResult() {
         val receipts: List<AcknowledgedReceipt> = frozenList(receipts)
+        override val outcome: PersistenceOutcome get() = PersistenceOutcome.CONFIRMED_COMMIT
     }
     /** contentAlreadyStored: the same content exists under an earlier receipt; this receipt is still not stored. */
-    data class Rejected(val rejection: EvidenceRejection, val contentAlreadyStored: Boolean = false) : EvidenceWriteResult()
+    data class Rejected(val rejection: EvidenceRejection, val contentAlreadyStored: Boolean = false) : EvidenceWriteResult() {
+        override val outcome: PersistenceOutcome get() = if (rejection == EvidenceRejection.PERSISTENCE_UNCONFIRMED)
+            PersistenceOutcome.UNKNOWN_PERSISTENCE_OUTCOME else PersistenceOutcome.CONFIRMED_ROLLBACK_OR_REJECTION
+    }
+    /**
+     * Something was committed, but not what was asked: some or all positions already existed. It is neither an
+     * acknowledgement of the frame nor a rollback; the caller must reconcile against storage.
+     */
+    data class StateChanged(val insertedReceipts: Int, val insertedRevisions: Int) : EvidenceWriteResult() {
+        override val outcome: PersistenceOutcome get() = PersistenceOutcome.CONFIRMED_STATE_CHANGE
+    }
+    /** Whether the frame is durable could not be established. It may be stored, in whole, or not at all. */
+    object Unconfirmed : EvidenceWriteResult() {
+        override val outcome: PersistenceOutcome get() = PersistenceOutcome.UNKNOWN_PERSISTENCE_OUTCOME
+        override fun toString(): String = "Unconfirmed"
+    }
 }
 
 /**
  * The only write capability a collector receives: wire text plus explicit receipt coordinates.
  * It has no parameter for a raw envelope, a canonical revision, a storage batch or a replay claim.
+ *
+ * Every implementation must block itself after an unknown outcome or a state change: from then on write refuses with
+ * RECONCILIATION_PENDING without touching storage and sessionAvailability answers RECONCILIATION_REQUIRED. There is no
+ * way to clear that block. It lives in memory and says nothing about another instance, process or restart.
  */
 interface ValidatedEvidenceWriter {
     val config: DatasetAdapterConfig
-    /** Read-only. UNUSED only when no durable receipt exists for this session identity. */
+    /** Read-only. UNUSED only when no durable receipt exists for this session identity and the writer is not blocked. */
     fun sessionAvailability(session: IngestSessionId): SessionAvailability
     fun inspect(text: String, receivedAt: MarketTimestamp, availableAt: MarketTimestamp): FrameInspection
     /** One frame, all or nothing. Element i receives sequence firstSequence + i. */

@@ -3,9 +3,10 @@ package com.vela.android.lab.core.marketdataset.ingestion
 import com.vela.android.lab.core.marketdataset.domain.*
 import com.vela.android.lab.core.marketdataset.storage.*
 
+/** commitUncertain: the append failed at or after COMMIT, so a null appendResult does not mean nothing was stored. */
 class DatasetBatchResult(parsed: List<DatasetParseOutcome>, candidates: List<CanonicalMarketBar>,
     quarantine: List<DatasetIngestionDiagnostic>, val appendResult: MarketAppendResult?,
-    val storageError: MarketStorageError? = null, val deferred: Int = 0) {
+    val storageError: MarketStorageError? = null, val deferred: Int = 0, val commitUncertain: Boolean = false) {
     val parsed: List<DatasetParseOutcome> = frozenList(parsed)
     val candidates: List<CanonicalMarketBar> = frozenList(candidates)
     val quarantine: List<DatasetIngestionDiagnostic> = frozenList(quarantine)
@@ -59,7 +60,8 @@ class OfflineDatasetBatchIngestor(private val config: DatasetAdapterConfig) {
                 MarketStorageError.EVIDENCE_AFTER_CUTOFF -> DatasetIngestionReason.EVIDENCE_AFTER_CUTOFF
                 else -> DatasetIngestionReason.STORAGE_REJECTED
             }
-            DatasetBatchResult(parsed, canonical.bars, listOf(batchIssue(reason)), null, failure.code, canonical.deferred)
+            DatasetBatchResult(parsed, canonical.bars, listOf(batchIssue(reason)), null, failure.code, canonical.deferred,
+                failure.commitUncertain)
         }
     }
 }

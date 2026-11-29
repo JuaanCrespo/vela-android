@@ -18,8 +18,13 @@ enum class MarketStorageError {
     HISTORY_NOT_PERSISTED, HISTORY_INCOMPLETE, EVIDENCE_AFTER_CUTOFF,
 }
 
-class MarketStorageException(val code: MarketStorageError, val diagnostic: String = code.name) :
-    IllegalStateException("${code.name}:$diagnostic")
+/**
+ * commitUncertain: the failure was raised after every statement of the transaction had run, at or after COMMIT, so
+ * whether the transaction is durable is unknown. false: the transaction never ran its statements to the end and was
+ * not committed.
+ */
+class MarketStorageException(val code: MarketStorageError, val diagnostic: String = code.name,
+    val commitUncertain: Boolean = false) : IllegalStateException("${code.name}:$diagnostic")
 
 internal fun demand(condition: Boolean, code: MarketStorageError, diagnostic: String = code.name) {
     if (!condition) throw MarketStorageException(code, diagnostic)
@@ -34,7 +39,8 @@ data class MarketAppendBatch(
 data class MarketAppendResult(val insertedReceipts: Int, val retriedReceipts: Int, val insertedRevisions: Int, val retriedRevisions: Int)
 
 /** Optional bounded replay proof, checked under append's existing writer transaction, never a query/opening API.
- * A replay append refuses receipts or revisions available after the cutoff. priorEvidence may extend past it. */
+ * A replay append refuses receipts or revisions available after the cutoff. priorEvidence may extend past it.
+ * It proves cutoff and persisted coverage only, not that the proposed revisions follow from the evidence. */
 class MarketReplayContext(priorEvidence: List<RawMarketEventEnvelope>, val cutoff: MarketTimestamp,
     val schemaVersion: DatasetSchemaVersion, val canonicalizationVersion: CanonicalizationVersion) {
     init { require(priorEvidence.size <= 512) }

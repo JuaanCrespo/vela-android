@@ -16,10 +16,11 @@ class DatasetIngestionIsolationTest {
             assertFalse(Regex("androidx?\\.|okhttp|retrofit|java\\.net|java\\.io|java\\.nio|db\\.room|data\\.paper|data\\.market|VelaLabApplication|WorkManager|AlarmManager|ViewModel").containsMatchIn(text), it.name)
             assertFalse(Regex("Instant\\.now|System\\.(currentTimeMillis|nanoTime)|UUID|Random|\\bDouble\\b|\\bFloat\\b|toDouble\\(|getDouble\\(|toEpochMilli|JSONObject|JSONArray|launch\\s*\\{|async\\s*\\{").containsMatchIn(text), it.name)
         }
-        // The only consumer is the unwired collector package; CollectorIsolationTest restricts what it may use.
-        val collector = File(main, "com/vela/android/lab/core/marketdataset/collector")
-        main.walkTopDown().filter { it.extension == "kt" && !it.toPath().startsWith(root.toPath()) &&
-            !it.toPath().startsWith(collector.toPath()) }.forEach {
+        // The only consumers are the unwired collector and the read-only history package, which uses the pure
+        // canonicalizer; CollectorIsolationTest and MarketHistoryIsolationTest restrict what each may use.
+        val consumers = listOf("collector", "history").map { File(main, "com/vela/android/lab/core/marketdataset/$it") }
+        main.walkTopDown().filter { file -> file.extension == "kt" && !file.toPath().startsWith(root.toPath()) &&
+            consumers.none { file.toPath().startsWith(it.toPath()) } }.forEach {
             assertFalse(it.readText().contains("marketdataset.ingestion"), "Unexpected runtime consumer: ${it.name}")
         }
     }

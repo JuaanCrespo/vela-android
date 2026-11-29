@@ -104,6 +104,6 @@ class CollectorIsolationTest {
         assertTrue(schema.contains("const val VERSION = 1"))
         assertTrue(File(main, "com/vela/android/lab/db/room/VelaDatabase.kt").readText().contains("version = 9,"))
         assertFalse(File(app, "schemas/com.vela.android.lab.db.room.VelaDatabase/10.json").exists())
-        assertEquals(5, sources("storage").size)
+        assertEquals(6, sources("storage").size)
     }
 }

@@ -23,7 +23,9 @@ internal object VelaStatusOverviewContent {
         const val evaluated = "Datos evaluados"
 
         const val noReport = "Todavía no hay una evaluación disponible en la app."
-        const val unconfirmed = "No se pudo confirmar qué datos quedaron guardados."
+        const val unconfirmed = "No se pudo confirmar el guardado"
+        const val review = "La recolección requiere revisión."
+        const val beforeStart = "La evaluación es anterior al inicio de la recopilación."
         const val empty = "La evaluación no encontró datos de mercado guardados."
         const val pending = "Hay datos recibidos que todavía no se revisaron."
         const val open = "La recopilación todavía no terminó."
@@ -35,6 +37,7 @@ internal object VelaStatusOverviewContent {
         const val refused = "Algunos datos no se pudieron validar o guardar."
         const val clock = "La hora de recepción de algunos datos no es consistente."
         const val alsoRefused = "Además, hay datos que no se guardaron."
+        const val timesInconsistent = "Las horas no coinciden: no se puede saber qué había pasado en ese momento."
         const val complete = "No se detectaron problemas en lo recibido. Esto no confirma que estén todos los datos del mercado."
 
         const val receivedLabel = "Datos recibidos"

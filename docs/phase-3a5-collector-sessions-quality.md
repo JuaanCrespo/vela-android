@@ -440,6 +440,10 @@ store unchanged), direct ingestion API:
 Validated writes: `OfflineDatasetBatchIngestor.ingest` and
 `MarketDatasetStore.append(batch, replay)`.
 
+*Correction (3.a.6, audit finding M2):* only the ingestor derives and validates canonical
+history. The replay overload enforces the cutoff and persisted coverage of what it is
+given; it does not verify that the supplied revisions follow from valid evidence.
+
 1. **Every submitted receipt must be available at or before the cutoff.** Otherwise the
    whole batch is refused with `EVIDENCE_AFTER_CUTOFF`. The ingestor refuses before any
    storage access, with one diagnostic per later receipt. The store enforces the same inside

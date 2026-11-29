@@ -3,6 +3,8 @@ package com.vela.android.lab.ui.dashboard
 import com.vela.android.lab.core.marketdataset.quality.DatasetQualityReport
 import com.vela.android.lab.core.marketdataset.quality.DatasetQualityStatus
 import com.vela.android.lab.core.marketdataset.quality.QualityCategory
+import com.vela.android.lab.core.marketdataset.quality.QualityLimitation
+import com.vela.android.lab.core.marketdataset.quality.QualityReason
 
 internal data class DataQualityUiState(val status: String, val explanation: String, val received: String,
     val rejected: String, val missing: String, val nextStep: String)
@@ -13,6 +15,9 @@ internal data class DataQualityPanel(val status: String, val explanation: String
 /** Pure mapping of an actual quality report. Without one it says so; it never reads, collects or opens anything. */
 internal object VelaDataQualityPresentation {
     private val text = VelaStatusOverviewContent.Quality
+    /** What is stored could not be confirmed, or a write waits for that confirmation. */
+    private val persistence = setOf(QualityReason.PERSISTENCE_UNCONFIRMED, QualityReason.PERSISTENCE_RECONCILIATION_REQUIRED,
+        QualityReason.RECONCILIATION_PENDING)
 
     fun from(report: DatasetQualityReport?): DataQualityUiState {
         if (report == null) {
@@ -20,7 +25,14 @@ internal object VelaDataQualityPresentation {
                 line(text.rejectedLabel, null), line(text.missingLabel, null), text.nextNoReport)
         }
         val (status, explanation, next) = when (report.status) {
-            DatasetQualityStatus.UNKNOWN -> Triple(text.notEvaluated, text.unconfirmed, text.nextUnconfirmed)
+            DatasetQualityStatus.UNKNOWN -> when {
+                report.cutoff?.let { it < report.startedAt } == true ->
+                    Triple(text.notEvaluated, text.beforeStart, text.nextNoReport)
+                QualityLimitation.UNKNOWN_OBSERVATION_BOUNDARY in report.limitations ->
+                    Triple(text.notEvaluated, text.noReport, text.nextNoReport)
+                report.issues.any { it.reason in persistence } -> Triple(text.unconfirmed, text.review, text.nextUnconfirmed)
+                else -> Triple(text.notEvaluated, text.noReport, text.nextNoReport)
+            }
             DatasetQualityStatus.NO_DATA -> Triple(text.noData, text.empty, text.nextEmpty)
             DatasetQualityStatus.PARTIAL -> Triple(text.incomplete, incompleteReason(report), text.nextIncomplete)
             DatasetQualityStatus.DEGRADED -> Triple(text.problems, problemReason(report), text.nextProblems)
@@ -52,6 +64,7 @@ internal object VelaDataQualityPresentation {
     }
 
     private fun problemReason(report: DatasetQualityReport): String {
+        if (QualityLimitation.HISTORICAL_ACCOUNTING_UNAVAILABLE in report.limitations) return text.timesInconsistent
         val categories = report.issues.filter { it.reason.degrades }.map { it.reason.category }.toSet()
         val refusal = setOf(QualityCategory.REJECTED_INPUT, QualityCategory.UNRESOLVED_REVISION, QualityCategory.STORAGE_CONFLICT)
         val main = when {

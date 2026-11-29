@@ -12,6 +12,13 @@ internal const val MAX_WRITER_BAR_HISTORY = 4_096
  *
  * It remembers the bar evidence it committed, bounded and only in memory. After a restart earlier minutes
  * cannot be proven and corrections of them fail closed. The caller owns and closes the store.
+ *
+ * New evidence may not declare an availability earlier than evidence this instance already committed. That
+ * guarantee is per writer instance and in memory: it does not cover another writer, process or a restart.
+ *
+ * After a write whose outcome is unknown, or that changed storage unasked, the instance is blocked for good: it
+ * remembers neither what that write stored nor a safe place to continue. Constructing another writer is not a
+ * recovery: what the unknown write left behind has not been reconciled.
  */
 class StoreBackedEvidenceWriter(
     private val store: MarketDatasetStore,
@@ -25,10 +32,16 @@ class StoreBackedEvidenceWriter(
     private val parser = AlpacaDatasetParser(config)
     private val history = HashMap<LogicalBarIdentity, BarHistory>()
     private var retained = 0
+    private var latestAvailability: MarketTimestamp? = null
+    /** True from the moment storage is asked to change until the outcome is confirmed. One that never is stays true. */
+    private var blocked = false
 
     init { require(barHistoryCapacity in 1..MAX_WRITER_BAR_HISTORY) }
 
-    override fun sessionAvailability(session: IngestSessionId): SessionAvailability = try {
+    @Synchronized
+    override fun sessionAvailability(session: IngestSessionId): SessionAvailability = if (blocked) {
+        SessionAvailability.RECONCILIATION_REQUIRED
+    } else try {
         if (store.readHighWater(session) == null) SessionAvailability.UNUSED else SessionAvailability.ALREADY_PERSISTED
     } catch (_: MarketStorageException) { SessionAvailability.UNAVAILABLE }
 
@@ -55,6 +68,8 @@ class StoreBackedEvidenceWriter(
     @Synchronized
     override fun write(session: IngestSessionId, firstSequence: IngestSequence, inputOrdinal: Int, text: String,
         receivedAt: MarketTimestamp, availableAt: MarketTimestamp): EvidenceWriteResult {
+        // Before anything else: a blocked writer neither reads nor writes, whatever the frame claims.
+        if (blocked) return rejected(EvidenceRejection.RECONCILIATION_PENDING)
         val count = try { elementCount(text) } catch (_: IngestionRejection) { return rejected(EvidenceRejection.INVALID_INPUT) }
         if (count == 0 || inputOrdinal < 0 || firstSequence.value > Long.MAX_VALUE - count) {
             return rejected(EvidenceRejection.INVALID_INPUT)
@@ -64,6 +79,10 @@ class StoreBackedEvidenceWriter(
         })
         val incoming = parser.parse(frame).filterIsInstance<DatasetParseOutcome.Market>().map { it.envelope }
         if (incoming.size != count) return rejected(EvidenceRejection.INVALID_INPUT)
+        val watermark = latestAvailability
+        if (watermark != null && incoming.any { it.availableAt < watermark } && addsEvidence(session, firstSequence, count)) {
+            return rejected(EvidenceRejection.AVAILABILITY_CLOCK_REGRESSION)
+        }
 
         val bars = incoming.mapNotNull { event -> minuteKey(event)?.let { Incoming(it, event) } }
         val keys = bars.map { it.key }.distinct()
@@ -75,14 +94,28 @@ class StoreBackedEvidenceWriter(
         superseded(bars)?.let { return it }
         // Nothing is deferred: every receipt that can be persisted is replayed and validated in this operation.
         val cutoff = (prior + incoming).maxOf { it.availableAt }
+        // Blocked until this write is confirmed: anything that escapes from here on leaves the writer blocked.
+        blocked = true
         val result = try { ingestor.ingest(store, listOf(frame), prior, cutoff) }
-        catch (_: RuntimeException) { return rejected(EvidenceRejection.PERSISTENCE_UNCONFIRMED) }
-        val append = result.appendResult ?: return confirmUnchanged(session, firstSequence, classify(result, bars))
-        if (append.insertedReceipts != count || append.retriedReceipts != 0) {
-            // Positions that already existed: either nothing new was written, or the outcome is not what was asked.
-            return rejected(if (append.insertedReceipts == 0) EvidenceRejection.IDENTICAL_RECEIPT_RETRY
-                else EvidenceRejection.PERSISTENCE_UNCONFIRMED)
+        catch (_: RuntimeException) { return EvidenceWriteResult.Unconfirmed }
+        val append = result.appendResult
+        if (append == null) {
+            // A failure at or after COMMIT proves nothing, whatever the high water later says.
+            if (result.commitUncertain) return EvidenceWriteResult.Unconfirmed
+            return confirmUnchanged(session, firstSequence, classify(result, bars)).also {
+                if (it.outcome == PersistenceOutcome.CONFIRMED_ROLLBACK_OR_REJECTION) blocked = false
+            }
         }
+        if (append.insertedReceipts != count || append.retriedReceipts != 0) {
+            // Positions already existed. Only a transaction that inserted nothing at all is a no-op retry.
+            if (append.insertedReceipts == 0 && append.insertedRevisions == 0) {
+                blocked = false
+                return rejected(EvidenceRejection.IDENTICAL_RECEIPT_RETRY)
+            }
+            advance(incoming)
+            return EvidenceWriteResult.StateChanged(append.insertedReceipts, append.insertedRevisions)
+        }
+        advance(incoming)
 
         val earlier = known.flatMap { it.revisions }.map { it.revisionIdentity }.toSet()
         val created = result.candidates.filter { it.revisionIdentity !in earlier }
@@ -102,10 +135,22 @@ class StoreBackedEvidenceWriter(
                 result.candidates.filter { it.identity == key })
         }
         retained += bars.size
+        blocked = false
         return EvidenceWriteResult.Committed(acknowledged)
     }
 
     private fun rejected(rejection: EvidenceRejection) = EvidenceWriteResult.Rejected(rejection)
+
+    /** False only for a pure retry of positions already committed. Unreadable state counts as new evidence. */
+    private fun addsEvidence(session: IngestSessionId, firstSequence: IngestSequence, count: Int): Boolean {
+        val water = try { store.readHighWater(session) } catch (_: MarketStorageException) { return true }
+        return water == null || firstSequence.value + count - 1 > water.value
+    }
+
+    private fun advance(committed: List<RawMarketEventEnvelope>) {
+        val latest = committed.maxOf { it.availableAt }
+        latestAvailability = latestAvailability?.let { maxOf(it, latest) } ?: latest
+    }
 
     private fun elementCount(text: String): Int = when (val root = LosslessDatasetJson(text).parse()) {
         is LosslessDatasetJson.Value.ArrayValue -> root.items.size
@@ -199,15 +244,18 @@ class StoreBackedEvidenceWriter(
         else EvidenceRejection.LATE_EVIDENCE_WOULD_REWRITE_COMMITTED
     }
 
-    /** After a refusal, re-reads the high-water. An unreadable or moved value is never reported as "not stored". */
+    /**
+     * After a refusal raised before COMMIT, re-reads the high-water as a second check. An unreadable or moved value is
+     * never reported as "not stored": a failed verification does not prove a failed transaction.
+     */
     private fun confirmUnchanged(session: IngestSessionId, firstSequence: IngestSequence,
-        rejection: EvidenceRejection): EvidenceWriteResult.Rejected {
-        // A sequence conflict expects a different high-water; a busy database never granted or kept the write.
+        rejection: EvidenceRejection): EvidenceWriteResult {
+        // A sequence conflict expects a different high-water; a database busy before COMMIT never ran the write.
         if (rejection == EvidenceRejection.SESSION_SEQUENCE_CONFLICT || rejection == EvidenceRejection.STORAGE_BUSY) {
             return rejected(rejection)
         }
         val expected = if (firstSequence.value == 0L) null else IngestSequence(firstSequence.value - 1)
         val unchanged = try { store.readHighWater(session) == expected } catch (_: MarketStorageException) { false }
-        return rejected(if (unchanged) rejection else EvidenceRejection.PERSISTENCE_UNCONFIRMED)
+        return if (unchanged) rejected(rejection) else EvidenceWriteResult.Unconfirmed
     }
 }

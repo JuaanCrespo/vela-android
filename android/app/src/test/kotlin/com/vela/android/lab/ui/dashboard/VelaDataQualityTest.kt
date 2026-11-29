@@ -112,19 +112,142 @@ class VelaDataQualityTest {
         failed.feed(minuteBar(0), 60); failed.interrupt(stamp(70))
         assertEquals("La recopilación terminó antes de tiempo por una falla o interrupción.", ui(failed, 70).explanation)
         val clock = rig().session
-        clock.feed(minuteBar(0), 100); clock.feed(minuteBar(1), 90)
+        clock.feed(minuteBar(0), 100); clock.feed(minuteBar(1), 90, 100)
         assertEquals("La hora de recepción de algunos datos no es consistente.", ui(clock, 120).explanation)
+    }
+
+    @Test fun `data refused because availability went backwards is shown as a problem and as not stored`() {
+        val session = rig().session
+        session.feed(minuteBar(0), 200); session.feed(minuteBar(1), 130); session.stop(stamp(210))
+        val state = ui(session, 210)
+        assertEquals("Se detectaron problemas", state.status)
+        assertEquals("La hora de recepción de algunos datos no es consistente. Además, hay datos que no se guardaron.",
+            state.explanation)
+        assertEquals("Datos rechazados: 1 envío", state.rejected)
+    }
+
+    /** 3.a.6-R1, audit finding B1: the wording of the reproduced ten minute clock lead. */
+    @Test fun `refusals after a corrected clock are never presented as evaluated data`() {
+        val session = rig().session
+        session.feed(minuteBar(0), 60); session.feed(minuteBar(1), 720)
+        for (minute in 2L..5L) session.feed(minuteBar(minute), (minute + 1) * 60)
+        session.stop(stamp(400))
+        val current = VelaDataQualityPresentation.from(session.currentQualityReport())
+        assertEquals("Se detectaron problemas", current.status)
+        assertEquals("La hora de recepción de algunos datos no es consistente. Además, hay datos que no se guardaron.",
+            current.explanation)
+        assertEquals("Datos recibidos: 6 envíos", current.received)
+        assertEquals("Datos rechazados: 4 envíos", current.rejected)
+        // Between the corrected clock and the lead no count can be given, and none is invented.
+        for (cutoff in listOf(180L, 400L, 719L)) {
+            val state = ui(session, cutoff)
+            assertEquals("Se detectaron problemas", state.status, "at $cutoff")
+            assertEquals(text.timesInconsistent, state.explanation)
+            for (line in listOf(state.received, state.rejected, state.missing)) {
+                assertTrue(line.endsWith(": No disponible"), line)
+            }
+            assertTrue(state.nextStep.startsWith("Próximo paso seguro: no te bases"))
+        }
+        assertEquals("Datos rechazados: 4 envíos", ui(session, 720).rejected)
+        for (cutoff in 0L..800L) assertNotEquals(text.evaluated, ui(session, cutoff).status, "at $cutoff")
+    }
+
+    @Test fun `a far future claim on input never stored is not presented as empty or healthy`() {
+        val session = rig().session
+        session.feed("{", received = 3, available = 4_102_444_800L)
+        for (state in listOf(ui(session, 100), VelaDataQualityPresentation.from(session.currentQualityReport()))) {
+            assertEquals("Se detectaron problemas", state.status)
+            assertFalse(state.rejected.contains("0 envíos"), state.rejected)
+        }
+    }
+
+    @Test fun `a report for a boundary of another session says nothing was evaluated`() {
+        val first = rig().session.also { it.feed(minuteBar(0), 60) }
+        val second = rig().session
+        val state = VelaDataQualityPresentation.from(second.currentQualityReport(first.observationBoundary()))
+        assertEquals("Calidad todavía no evaluada", state.status)
+        assertEquals(text.noReport, state.explanation)
+        for (line in listOf(state.received, state.rejected, state.missing)) assertTrue(line.endsWith(": No disponible"), line)
+    }
+
+    @Test fun `an evaluation before the session started has no counts and says why`() {
+        val store = MarketDatasetStore.open(JdbcMarketConnection(temp.resolve("before.db")), DatasetId("ux02-before"))
+        opened += store
+        val session = OfflineMarketCollector(StoreBackedEvidenceWriter(store, iexConfig)).active(at = 100)
+        session.feed(minuteBar(0), 160); session.stop(stamp(170))
+        val state = ui(session, 99)
+        assertEquals("Calidad todavía no evaluada", state.status)
+        assertEquals("La evaluación es anterior al inicio de la recopilación.", state.explanation)
+        for (line in listOf(state.received, state.rejected, state.missing)) assertTrue(line.endsWith(": No disponible"), line)
+        assertFalse(listOf(state.received, state.rejected, state.missing).any { line -> line.any { it.isDigit() } })
+        // A known empty session still shows its real zeros.
+        assertEquals("Datos recibidos: 0 envíos", ui(session, 100).received)
     }
 
     @Test fun `unconfirmed storage shows unavailable instead of a rejected count`() {
         val rig = rig()
         rig.session.feed(minuteBar(0), 60); rig.store.close(); rig.session.feed(minuteBar(1), 120)
         val state = ui(rig.session, 120)
-        assertEquals("Calidad todavía no evaluada", state.status)
-        assertEquals("No se pudo confirmar qué datos quedaron guardados.", state.explanation)
+        assertEquals("No se pudo confirmar el guardado", state.status)
+        assertEquals("La recolección requiere revisión.", state.explanation)
+        assertEquals("Próximo paso seguro: no uses estos datos hasta revisar qué quedó guardado.", state.nextStep)
         assertEquals("Datos rechazados: No disponible", state.rejected)
         assertEquals("Períodos sin información: No disponible", state.missing)
         assertEquals("Datos recibidos: 2 envíos", state.received)
+    }
+
+    /** 3.a.6-R2: the typed unknown outcome, the blocked states it leaves behind and their wording. */
+    private fun assertNeedsReview(state: DataQualityUiState, context: String) {
+        assertEquals("No se pudo confirmar el guardado", state.status, context)
+        assertEquals("La recolección requiere revisión.", state.explanation, context)
+        assertEquals("Próximo paso seguro: no uses estos datos hasta revisar qué quedó guardado.", state.nextStep, context)
+        assertEquals("Datos rechazados: No disponible", state.rejected, context)
+        assertEquals("Períodos sin información: No disponible", state.missing, context)
+    }
+
+    private fun faulting(name: String): Triple<FaultingMarketConnection, ValidatedEvidenceWriter, MarketDatasetStore> {
+        val sql = FaultingMarketConnection(JdbcMarketConnection(temp.resolve("$name.db")))
+        val store = MarketDatasetStore.open(sql, DatasetId("3a6-r2-ux")).also { opened += it }
+        return Triple(sql, StoreBackedEvidenceWriter(store, iexConfig), store)
+    }
+
+    @Test fun `a write whose acknowledgement was lost is never shown as healthy, empty or refused`() {
+        val (sql, writer, _) = faulting("lost-ack")
+        val session = OfflineMarketCollector(writer).active()
+        session.feed(minuteBar(0), 60)
+        sql.loseAcknowledgement = true
+        session.feed(minuteBar(1), 120)
+        assertNeedsReview(ui(session, 120), "historical")
+        val current = VelaDataQualityPresentation.from(session.currentQualityReport())
+        assertNeedsReview(current, "current")
+        assertEquals("Datos recibidos: 2 envíos", current.received)
+    }
+
+    @Test fun `a session that meets a blocked writer or ends while it is blocked says it requires review`() {
+        for (meets in listOf(true, false)) {
+            val (sql, writer, _) = faulting("blocked-$meets")
+            val first = OfflineMarketCollector(writer).active(request("S1"))
+            val second = OfflineMarketCollector(writer).active(request("S2"))
+            second.feed(minuteBar(0), 60)
+            sql.loseAcknowledgement = true
+            first.feed(minuteBar(1), 120)
+            val before = sql.contents()
+            if (meets) second.feed(minuteBar(2), 180) else second.stop(stamp(180))
+            assertEquals(before, sql.contents(), "meets=$meets")
+            assertNeedsReview(VelaDataQualityPresentation.from(second.currentQualityReport()), "meets=$meets")
+        }
+    }
+
+    @Test fun `a session that ended before the block keeps what it reported`() {
+        val (sql, writer, _) = faulting("ended-before")
+        val first = OfflineMarketCollector(writer).active(request("S1"))
+        first.feed(minuteBar(0), 60); first.stop(stamp(70))
+        val captured = VelaDataQualityPresentation.from(first.currentQualityReport())
+        val second = OfflineMarketCollector(writer).active(request("S2"), 100)
+        sql.loseAcknowledgement = true
+        second.feed(minuteBar(1), 120)
+        assertEquals(captured, VelaDataQualityPresentation.from(first.currentQualityReport()))
+        assertEquals("Datos evaluados", captured.status)
     }
 
     @Test fun `unknown input counts are never displayed as zero`() {

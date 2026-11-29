@@ -30,7 +30,7 @@ class DatasetQualityEvaluatorTest {
             assertEquals(DatasetQualityStatus.NO_DATA, report.status)
             assertEquals(0L, report.persisted!!.receipts); assertNull(report.persisted!!.highestSequence)
             assertEquals(0L, report.coverage.single().observedMinutes)
-            assertEquals(QualityPolicyVersion(1), report.policyVersion)
+            assertEquals(QualityPolicyVersion(4), report.policyVersion)
         }
         val control = evaluate(input(listOf(ObservedFrame(at(60), ObservedDisposition.CONTROL))))
         assertEquals(DatasetQualityStatus.NO_DATA, control.status)
@@ -39,6 +39,46 @@ class DatasetQualityEvaluatorTest {
 
     @Test fun `cutoff before the session is unknown`() {
         assertEquals(DatasetQualityStatus.UNKNOWN, DatasetQualityEvaluator.evaluate(input(), at(-1)).status)
+    }
+
+    @Test fun `before the session nothing is counted covered or reported as zero`() {
+        val frames = listOf(bar(0, available = 60), refused(QualityReason.INVALID_FIELD, -5))
+        val report = DatasetQualityEvaluator.evaluate(input(frames, signals = listOf(
+            ObservedSignal(at(-3), ObservedSignalKind.CONNECTION_LOST))), at(-1))
+        assertEquals(DatasetQualityStatus.UNKNOWN, report.status)
+        assertNull(report.persisted); assertNull(report.observed); assertNull(report.activatedAt); assertNull(report.endedAt)
+        assertTrue(report.coverage.isEmpty()); assertTrue(report.issues.isEmpty())
+        assertTrue(QualityLimitation.SESSION_NOT_STARTED in report.limitations)
+        assertFalse(QualityLimitation.SESSION_OPEN in report.limitations)
+        // From the start on, an observed empty session has real zeros.
+        val started = evaluate(input(ended = null), 0)
+        assertEquals(DatasetQualityStatus.NO_DATA, started.status)
+        assertEquals(0L, started.persisted!!.receipts); assertEquals(0L, started.observed!!.dataFrames)
+        assertFalse(QualityLimitation.SESSION_NOT_STARTED in started.limitations)
+    }
+
+    @Test fun `truncated refusal detail is a limitation and no gap is called unexplained`() {
+        val dropped = ObservedFrame(at(900), ObservedDisposition.REJECTED, QualityReason.UNRESOLVED_PARENT,
+            rejectedBarsTruncated = true)
+        val frames = listOf(bar(0), bar(2, sequence = 1), dropped)
+        val before = evaluate(input(frames, ended = 1000), 600)
+        assertFalse(before.rejectedBarDetailTruncated)
+        assertEquals(listOf(GapCause.UNEXPLAINED), before.coverage.single().missing.single().causes)
+        val after = evaluate(input(frames, ended = 1000), 1000)
+        assertTrue(after.rejectedBarDetailTruncated)
+        assertTrue(QualityLimitation.REJECTED_BAR_DETAIL_TRUNCATED in after.limitations)
+        assertEquals(listOf(GapCause.REJECTION_DETAIL_TRUNCATED), after.coverage.single().missing.single().causes)
+    }
+
+    @Test fun `availability regressions are counted once per frame and degrade`() {
+        val flagged = ObservedFrame(at(100), ObservedDisposition.REJECTED, QualityReason.AVAILABILITY_CLOCK_REGRESSION,
+            availabilityRegression = true)
+        val byWriter = refused(QualityReason.AVAILABILITY_CLOCK_REGRESSION, 110)
+        val pending = ObservedFrame(at(120), ObservedDisposition.PENDING, availabilityRegression = true)
+        val report = evaluate(input(listOf(bar(0), flagged, byWriter, pending)))
+        assertEquals(DatasetQualityStatus.DEGRADED, report.status)
+        assertEquals(3L, report.observed!!.availabilityRegressions); assertEquals(0L, report.observed!!.clockRegressions)
+        assertEquals(listOf(QualityIssueCount(QualityReason.AVAILABILITY_CLOCK_REGRESSION, 3)), report.issues)
     }
 
     @Test fun `contiguous accepted minutes of an ended session are complete only within the observed scope`() {
@@ -100,7 +140,9 @@ class DatasetQualityEvaluatorTest {
         val report = evaluate(input(listOf(bar(0), refused(reason, 90))))
         assertEquals(listOf(QualityIssueCount(reason, 1)), report.issues)
         val expected = when {
-            reason == QualityReason.PERSISTENCE_UNCONFIRMED -> DatasetQualityStatus.UNKNOWN
+            reason == QualityReason.PERSISTENCE_UNCONFIRMED ||
+                reason == QualityReason.PERSISTENCE_RECONCILIATION_REQUIRED ||
+                reason == QualityReason.RECONCILIATION_PENDING -> DatasetQualityStatus.UNKNOWN
             reason == QualityReason.OUT_OF_ORDER_EVENT -> DatasetQualityStatus.COMPLETE_WITHIN_OBSERVED_SCOPE
             else -> DatasetQualityStatus.DEGRADED
         }
@@ -119,7 +161,7 @@ class DatasetQualityEvaluatorTest {
                 ObservedSignal(at(98), ObservedSignalKind.PROVIDER_ERROR))))
         assertEquals(AcknowledgedEvidence(4, 2, 1, 1, 0, 3), report.persisted)
         assertEquals(ObservedInput(dataFrames = 9, committedFrames = 4, controlFrames = 1, rejectedFrames = 5, pendingFrames = 0,
-            unsupportedProviderFieldFrames = 1, invalidTimestampFrames = 1, clockRegressions = 1, outOfOrderEvents = 1,
+            unsupportedProviderFieldFrames = 1, invalidTimestampFrames = 1, clockRegressions = 1, availabilityRegressions = 0, outOfOrderEvents = 1,
             unresolvedRevisionFrames = 1, storageConflictFrames = 1, overflowFrames = 1, connectionInterruptions = 1,
             providerErrors = 1), report.observed)
         assertEquals(report.issues.map { it.reason }.sortedBy { it.ordinal }, report.issues.map { it.reason })

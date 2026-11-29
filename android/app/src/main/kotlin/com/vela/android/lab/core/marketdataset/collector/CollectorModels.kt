@@ -20,10 +20,12 @@ data class CollectorLimits(
     val maxRecordedEvents: Int = 4_096,
     val maxAcceptedReceipts: Int = 4_096,
     val maxSessions: Int = 64,
+    /** Refused minutes retained per session for gap attribution. Frame counts do not depend on it. */
+    val maxRejectedBarSlots: Int = 4_096,
 ) {
     init {
         require(maxQueuedFrames in 1..64 && maxQueuedChars in 1..262_144 && maxRecordedEvents in 1..4_096 &&
-            maxAcceptedReceipts in 1..4_096 && maxSessions in 1..64)
+            maxAcceptedReceipts in 1..4_096 && maxSessions in 1..64 && maxRejectedBarSlots in 1..4_096)
     }
 }
 
@@ -37,27 +39,59 @@ enum class CollectorOfferStatus { QUEUED, OVERFLOW, FRAME_TOO_LARGE, SESSION_CAP
 /** ordinal is the transport order, not a durable sequence. QUEUED is not an acknowledgement. */
 data class CollectorOffer(val ordinal: Long, val status: CollectorOfferStatus)
 
-enum class CollectorFrameDisposition { COMMITTED, CONTROL, REJECTED }
+/**
+ * RECONCILIATION_REQUIRED: storage changed, but not as the frame asked. It is neither committed nor rolled back.
+ * UNCONFIRMED: whether the frame is stored is unknown. It is neither committed nor rejected.
+ * REJECTED: confirmed not stored by this delivery.
+ */
+enum class CollectorFrameDisposition { COMMITTED, CONTROL, REJECTED, RECONCILIATION_REQUIRED, UNCONFIRMED }
+
+/**
+ * Why a collector accepts nothing more: the session whose write is unconfirmed, changed storage unasked or met a
+ * blocked writer, and that reason. It is set once, in memory, and nothing clears it.
+ */
+data class ReconciliationBarrier(val sessionId: IngestSessionId, val reason: QualityReason)
 
 /** Only COMMITTED acknowledges persistence; firstSequence is present only then. */
 data class CollectorFrameResult(val ordinal: Long, val disposition: CollectorFrameDisposition,
     val reason: QualityReason?, val receipts: Int, val firstSequence: Long?)
 
-data class CollectorDiagnostic(val ordinal: Long, val at: MarketTimestamp, val reason: QualityReason)
+/** at is the later of the two times the input declared, which are kept exactly as given. */
+data class CollectorDiagnostic(val ordinal: Long, val at: MarketTimestamp, val reason: QualityReason,
+    val receivedAt: MarketTimestamp, val availableAt: MarketTimestamp)
+
+/**
+ * One point in a session's causal record: everything the session had observed up to it. It is assigned by the session,
+ * never read from a clock. A report evaluated at one boundary stays equal whatever is observed afterwards. It belongs
+ * to the session that captured it and lives in memory only.
+ */
+class ObservationBoundary internal constructor(
+    internal val owner: Any,
+    val sessionId: IngestSessionId,
+    val through: Long,
+    /** What the bounded log had already lost at this point. */
+    internal val earliestUnrecordedAt: MarketTimestamp?,
+    internal val firstUnrecordedPosition: Long?,
+) {
+    override fun toString(): String = "ObservationBoundary(${sessionId.value}, through=$through)"
+}
 
 /**
  * In-memory totals that only increase. Every offered input is in exactly one of: committed, control,
- * rejected, overflow, discarded, outside collection, or still pending.
+ * rejected, overflow, discarded, outside collection, requiring reconciliation, unconfirmed, or still pending.
+ * committedFrames and acceptedReceipts count acknowledged writes only.
  */
 data class CollectorCounters(val offered: Long, val committedFrames: Long, val controlFrames: Long,
     val rejectedFrames: Long, val overflowFrames: Long, val discardedFrames: Long, val outsideCollectionFrames: Long,
-    val acceptedReceipts: Long, val connectionInterruptions: Long, val providerErrors: Long, val unrecordedEvents: Long)
+    val acceptedReceipts: Long, val connectionInterruptions: Long, val providerErrors: Long, val unrecordedEvents: Long,
+    val reconciliationFrames: Long = 0, val unconfirmedFrames: Long = 0)
 
 /** diagnostics: refused or irregular input. events: connection and termination events, in the order recorded. */
 data class CollectorSessionSnapshot(val sessionId: IngestSessionId, val state: CollectorState,
     val startedAt: MarketTimestamp, val activatedAt: MarketTimestamp?, val endedAt: MarketTimestamp?,
     val failure: QualityReason?, val nextSequence: Long, val pendingFrames: Int, val counters: CollectorCounters,
-    val diagnostics: List<CollectorDiagnostic>, val events: List<ObservedSignal>)
+    val diagnostics: List<CollectorDiagnostic>, val events: List<ObservedSignal>, val rejectedBarDetailTruncated: Boolean,
+    val reconciliationBarrier: ReconciliationBarrier? = null)
 
 enum class CollectorTransition { APPLIED, REJECTED_INVALID_STATE, REJECTED_PENDING_INPUT }
 
@@ -66,6 +100,8 @@ data class CollectorStop(val transition: CollectorTransition, val frames: List<C
 enum class CollectorStartRejection {
     ACTIVE_SESSION, COLLECTOR_CAPACITY, SOURCE_MISMATCH, INVALID_SCOPE, SESSION_ID_REUSED,
     SESSION_ID_ALREADY_PERSISTED, STORAGE_UNAVAILABLE,
+    /** This collector or its writer is blocked until what storage holds has been reconciled. */
+    RECONCILIATION_REQUIRED,
 }
 
 sealed class CollectorStart {
