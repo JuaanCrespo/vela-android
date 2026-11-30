@@ -37,7 +37,8 @@ object AndroidMarketDatasetDatabase {
     catch (_: SQLiteDatabaseLockedException) { throw MarketStorageException(MarketStorageError.SQL_BUSY) }
     catch (_: SQLiteTableLockedException) { throw MarketStorageException(MarketStorageError.SQL_BUSY) }
 
-    private class AndroidConnection(private val db: SQLiteDatabase) : MarketSqlConnection {
+    /** The writing connection over an already configured database. The V2 factory configures it the same way. */
+    internal class AndroidConnection(private val db: SQLiteDatabase) : MarketSqlConnection {
         override fun execute(sql: String, arguments: List<String?>) {
             db.execSQL(sql, arguments.toTypedArray())
         }

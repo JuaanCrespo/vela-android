@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <!--
+      Used only through phase-3a7-runtime.init.gradle, in place of the default test manifest. It selects the one
+      guarded 3.a.7 runner. Verify the packaged result before any execution.
+    -->
+    <instrumentation
+        android:name="com.vela.android.lab.core.marketdataset.runtime.phase3a7.Phase3a7Runner"
+        android:targetPackage="com.vela.android.lab"
+        android:functionalTest="false"
+        android:handleProfiling="false" />
+</manifest>

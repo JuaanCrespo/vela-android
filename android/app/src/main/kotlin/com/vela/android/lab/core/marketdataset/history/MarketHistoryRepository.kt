@@ -19,9 +19,88 @@ import com.vela.android.lab.core.marketdataset.storage.*
  *
  * Complete means nothing of the declared scope was left out. It never means the provider data is complete, that stored
  * times are authentic (V1) or that training or trading is permitted.
+ *
+ * receipts and barHistory take a specification and are [ReadGuarantee.BOUNDS_ONLY]. capture, load and verifiedReceipts
+ * are [ReadGuarantee.VERIFIED_SNAPSHOT]. A snapshot read refuses a receipt whose content or times changed since capture;
+ * a bounds read cannot know that on V1.
+ *
+ * A receipt in scope that shares a provider native identity with a different content refuses the read: bars through
+ * their replay, quotes and trades through the same rule.
+ *
+ * Every call verifies its scope again. [verified] verifies once for many reads: they share one read transaction, so what
+ * was verified is exactly what is then selected. On a rollback journal database no writer can commit meanwhile.
+ *
+ * Over a dataset with a trusted reference every read, or verified context, first authenticates the whole dataset
+ * against it, inside the same transaction.
  */
 class MarketHistoryRepository(private val reader: MarketDatasetReader, private val limits: HistoryLimits = HistoryLimits()) {
     private val scope = VerifiedScope(limits)
+
+    /** What one verified context already established inside its read transaction. */
+    private class Memo {
+        var datasetVerified = false
+        val pinned = HashMap<String, Map<MinuteId, Int>>()
+        val judged = HashSet<String>()
+        val loaded = HashMap<MarketFingerprint, SnapshotHistory>()
+    }
+
+    /** One read transaction. owner binds the cursors it produces. */
+    private class Boundary(val view: MarketReadView, val owner: Any, val memo: Memo?)
+
+    /**
+     * Runs [block] inside one read transaction with one shared verification. The context and its cursors end with the
+     * block. An exception thrown by the block is reported as a failed read.
+     */
+    fun <T> verified(block: (VerifiedHistory) -> T): HistoryResult<T> = reading { view ->
+        val context = VerifiedHistory(view)
+        try { HistoryResult.Complete(block(context)) } finally { context.expire() }
+    }
+
+    /** The reads of one verified context: the repository's own, over one transaction. */
+    inner class VerifiedHistory internal constructor(view: MarketReadView) {
+        private var boundary: Boundary? = Boundary(view, Any(), Memo())
+
+        /** The dataset and format everything in this context is bound to. */
+        val identity: DatasetIdentity = DatasetIdentity(reader.datasetId, view.schemaFingerprint, view.databaseVersion)
+
+        /** The trusted state this context authenticated when it started; null without a trusted reference (V1). */
+        val trustedState: SnapshotAnchor? = view.attestation?.let { trust ->
+            trust.headAt(trust.generation)?.let { SnapshotAnchor(trust.generation, it) }
+        }
+
+        internal fun expire() { boundary = null }
+
+        private fun <T> within(read: (Boundary) -> HistoryResult<T>): HistoryResult<T> =
+            boundary?.let(read) ?: HistoryResult.Unavailable(HistoryUnavailableReason.DATASET_CLOSED)
+
+        fun sessions(cursor: HistoryCursor? = null,
+            limit: Int = limits.maxPageSize): HistoryResult<HistoryPage<StoredSession>> =
+            within { sessions(it, cursor, limit) }
+        fun instruments(cursor: HistoryCursor? = null,
+            limit: Int = limits.maxPageSize): HistoryResult<HistoryPage<StoredInstrument>> =
+            within { instruments(it, cursor, limit) }
+        fun storedRange(source: MarketSourceIdentity): HistoryResult<HistorySpan> = within { storedRange(it, source) }
+        fun receipts(bounds: DatasetSnapshotSpec, cursor: HistoryCursor? = null,
+            limit: Int = limits.maxPageSize): HistoryResult<HistoryPage<RawMarketEventEnvelope>> =
+            within { receipts(it, bounds, cursor, limit) }
+        fun barHistory(bounds: DatasetSnapshotSpec, cursor: HistoryCursor? = null,
+            limit: Int = limits.maxPageSize): HistoryResult<HistoryPage<MinuteRevisions>> =
+            within { barHistory(it, bounds, cursor, limit) }
+        fun capture(request: SnapshotRequest): HistoryResult<SnapshotHistory> =
+            capture(request) { block -> within(block) }
+        fun load(snapshot: MarketSnapshot): HistoryResult<SnapshotHistory> = within { load(it, snapshot) }
+        fun verifiedReceipts(snapshot: MarketSnapshot, cursor: HistoryCursor? = null,
+            limit: Int = limits.maxPageSize): HistoryResult<HistoryPage<RawMarketEventEnvelope>> =
+            within { verifiedReceipts(it, snapshot, cursor, limit) }
+    }
+
+    private fun <T> once(block: (Boundary) -> HistoryResult<T>): HistoryResult<T> =
+        reading { view -> block(Boundary(view, reader, null)) }
+
+    private fun datasetProblem(boundary: Boundary): HistoryResult<Nothing>? {
+        if (boundary.memo?.datasetVerified == true) return null
+        return scope.dataset(boundary.view).also { if (it == null) boundary.memo?.datasetVerified = true }
+    }
 
     fun identity(): HistoryResult<DatasetIdentity> = reading { view ->
         HistoryResult.Complete(DatasetIdentity(reader.datasetId, view.schemaFingerprint, view.databaseVersion))
@@ -31,47 +110,55 @@ class MarketHistoryRepository(private val reader: MarketDatasetReader, private v
      * Session prefixes as committed now, in session order. A continuation is refused once the dataset changed, so
      * pages of one listing never mix two states: start the listing again.
      */
-    fun sessions(cursor: HistoryCursor? = null, limit: Int = limits.maxPageSize): HistoryResult<HistoryPage<StoredSession>> {
+    fun sessions(cursor: HistoryCursor? = null, limit: Int = limits.maxPageSize): HistoryResult<HistoryPage<StoredSession>> =
+        once { sessions(it, cursor, limit) }
+
+    private fun sessions(within: Boundary, cursor: HistoryCursor?, limit: Int): HistoryResult<HistoryPage<StoredSession>> {
         val held = if (cursor == null) null
-            else (cursor as? HistoryCursor.Sessions)?.takeIf { it.reader === reader } ?: return invalid()
+            else (cursor as? HistoryCursor.Sessions)?.takeIf { it.owner === within.owner } ?: return invalid()
         if (!validPage(limit)) return invalid()
-        return reading { view ->
-            val boundary = view.boundary()
-            if (held != null && held.boundary != boundary) return@reading invalid()
-            scope.dataset(view)?.let { return@reading it }
-            val rows = view.sessionPage(held?.after, limit + 1)
-            // Only a row that read back exactly may be listed or position the next page.
-            val items = rows.take(limit).map { scope.storedSession(it) ?: return@reading scope.badSession(it) }
-            page(items, if (rows.size > limit) HistoryCursor.Sessions(reader, boundary, rows[limit - 1].sessionId) else null)
-        }
+        val view = within.view
+        val boundary = view.boundary()
+        if (held != null && held.boundary != boundary) return invalid()
+        datasetProblem(within)?.let { return it }
+        val rows = view.sessionPage(held?.after, limit + 1)
+        // Only a row that read back exactly may be listed or position the next page.
+        val items = rows.take(limit).map { scope.storedSession(it) ?: return scope.badSession(it) }
+        return page(items, if (rows.size > limit) HistoryCursor.Sessions(within.owner, boundary, rows[limit - 1].sessionId) else null)
     }
 
     /** Series stored now, with the first and last event instant of each. Continuations behave as for [sessions]. */
-    fun instruments(cursor: HistoryCursor? = null, limit: Int = limits.maxPageSize): HistoryResult<HistoryPage<StoredInstrument>> {
+    fun instruments(cursor: HistoryCursor? = null, limit: Int = limits.maxPageSize): HistoryResult<HistoryPage<StoredInstrument>> =
+        once { instruments(it, cursor, limit) }
+
+    private fun instruments(within: Boundary, cursor: HistoryCursor?,
+        limit: Int): HistoryResult<HistoryPage<StoredInstrument>> {
         val held = if (cursor == null) null
-            else (cursor as? HistoryCursor.Instruments)?.takeIf { it.reader === reader } ?: return invalid()
+            else (cursor as? HistoryCursor.Instruments)?.takeIf { it.owner === within.owner } ?: return invalid()
         if (!validPage(limit)) return invalid()
-        return reading { view ->
-            val boundary = view.boundary()
-            if (held != null && held.boundary != boundary) return@reading invalid()
-            scope.dataset(view)?.let { return@reading it }
-            val keys = view.seriesPage(held?.after, limit + 1)
-            val items = keys.take(limit).map { key ->
-                val identity = key.identity()
-                val first = view.seriesBound(key, last = false)
-                val last = view.seriesBound(key, last = true)
-                if (identity == null || first == null || last == null) {
-                    return@reading scope.failure(IntegrityFinding(IntegrityReason.CORRUPT_RECEIPT))
-                }
-                StoredInstrument(identity.first, identity.second, first, last)
+        val view = within.view
+        val boundary = view.boundary()
+        if (held != null && held.boundary != boundary) return invalid()
+        datasetProblem(within)?.let { return it }
+        val keys = view.seriesPage(held?.after, limit + 1)
+        val items = keys.take(limit).map { key ->
+            val identity = key.identity()
+            val first = view.seriesBound(key, last = false)
+            val last = view.seriesBound(key, last = true)
+            if (identity == null || first == null || last == null) {
+                return scope.failure(IntegrityFinding(IntegrityReason.CORRUPT_RECEIPT))
             }
-            page(items, if (keys.size > limit) HistoryCursor.Instruments(reader, boundary, keys[limit - 1]) else null)
+            StoredInstrument(identity.first, identity.second, first, last)
         }
+        return page(items, if (keys.size > limit) HistoryCursor.Instruments(within.owner, boundary, keys[limit - 1]) else null)
     }
 
     /** First and last bar event instant committed now for one source. Not part of any snapshot. */
-    fun storedRange(source: MarketSourceIdentity): HistoryResult<HistorySpan> = reading { view ->
-        scope.dataset(view)?.let { return@reading it }
+    fun storedRange(source: MarketSourceIdentity): HistoryResult<HistorySpan> = once { storedRange(it, source) }
+
+    private fun storedRange(within: Boundary, source: MarketSourceIdentity): HistoryResult<HistorySpan> {
+        val view = within.view
+        datasetProblem(within)?.let { return it }
         var first: MarketTimestamp? = null
         var last: MarketTimestamp? = null
         var total = 0L
@@ -82,17 +169,17 @@ class MarketHistoryRepository(private val reader: MarketDatasetReader, private v
             for (row in rows) {
                 after = row.sessionId
                 total++
-                val stored = scope.storedSession(row) ?: return@reading scope.badSession(row)
+                val stored = scope.storedSession(row) ?: return scope.badSession(row)
                 val water = stored.highWater
                 if (stored.source != source || water == null) continue
-                if (++committed > limits.maxSessions) return@reading HistoryResult.CapacityExceeded(HistoryCapacity.SESSIONS)
+                if (++committed > limits.maxSessions) return HistoryResult.CapacityExceeded(HistoryCapacity.SESSIONS)
                 view.sessionBarBound(row.sessionId, water.value, last = false)?.let { first = minOf(first ?: it, it) }
                 view.sessionBarBound(row.sessionId, water.value, last = true)?.let { last = maxOf(last ?: it, it) }
             }
         } while (rows.size == CHUNK)
         val start = first
         val end = last
-        if (start != null && end != null) HistoryResult.Complete(HistorySpan(start, end))
+        return if (start != null && end != null) HistoryResult.Complete(HistorySpan(start, end))
         else HistoryResult.Unavailable(when {
             total == 0L -> HistoryUnavailableReason.EMPTY_DATASET
             committed == 0 -> HistoryUnavailableReason.NO_COMMITTED_EVIDENCE
@@ -102,84 +189,138 @@ class MarketHistoryRepository(private val reader: MarketDatasetReader, private v
 
     /**
      * Raw receipts inside the bounds, ordered by session and sequence. Every page first verifies every receipt of the
-     * pinned prefixes, so none can be left out by the values it is selected by.
+     * pinned prefixes, so none can be left out by the values it is selected by. [ReadGuarantee.BOUNDS_ONLY].
      */
     fun receipts(bounds: DatasetSnapshotSpec, cursor: HistoryCursor? = null,
-        limit: Int = limits.maxPageSize): HistoryResult<HistoryPage<RawMarketEventEnvelope>> {
+        limit: Int = limits.maxPageSize): HistoryResult<HistoryPage<RawMarketEventEnvelope>> =
+        once { receipts(it, bounds, cursor, limit) }
+
+    private fun receipts(within: Boundary, bounds: DatasetSnapshotSpec, cursor: HistoryCursor?,
+        limit: Int): HistoryResult<HistoryPage<RawMarketEventEnvelope>> {
         val query = bounds.specFingerprint.hex
-        val start = if (cursor == null) HistoryCursor.Receipts(reader, query, 0, -1L)
-            else (cursor as? HistoryCursor.Receipts)?.takeIf { it.reader === reader && it.query == query } ?: return invalid()
+        val start = if (cursor == null) HistoryCursor.Receipts(within.owner, query, 0, -1L)
+            else (cursor as? HistoryCursor.Receipts)?.takeIf { it.owner === within.owner && it.query == query } ?: return invalid()
         if (!validPage(limit)) return invalid()
-        return reading { view ->
-            boundsProblem(view, bounds)?.let { return@reading it }
-            val order = bounds.scope.highWater.withIndex().associate { (index, position) -> position.session to index }
-            val items = ArrayList<RawMarketEventEnvelope>()
-            var next: HistoryCursor? = null
-            var scanned = 0
-            val verified = scope.pinned(view, bounds) { event ->
-                val index = order.getValue(event.ingestPosition.session)
-                val sequence = event.ingestPosition.sequence.value
-                val follows = index > start.session || (index == start.session && sequence > start.afterSequence)
-                // The page is filled from verified receipts; the verification itself never stops with it.
-                if (next == null && follows && event.eventTime in bounds.eventTimeRange &&
-                    MarketAvailability.isVisible(event.availableAt, bounds.availabilityCutoff)) {
-                    scanned++
-                    if (inBounds(bounds, event)) items += event
-                    if (items.size == limit || scanned >= limits.maxScannedPerPage) {
-                        next = HistoryCursor.Receipts(reader, query, index, sequence)
-                    }
+        val view = within.view
+        boundsProblem(view, bounds)?.let { return it }
+        val order = bounds.scope.highWater.withIndex().associate { (index, position) -> position.session to index }
+        val items = ArrayList<RawMarketEventEnvelope>()
+        var next: HistoryCursor? = null
+        var scanned = 0
+        // The page is filled from verified receipts; the verification itself never stops with it.
+        fun offer(event: RawMarketEventEnvelope) {
+            val index = order.getValue(event.ingestPosition.session)
+            val sequence = event.ingestPosition.sequence.value
+            val follows = index > start.session || (index == start.session && sequence > start.afterSequence)
+            if (next == null && follows && event.eventTime in bounds.eventTimeRange &&
+                MarketAvailability.isVisible(event.availableAt, bounds.availabilityCutoff)) {
+                scanned++
+                if (inBounds(bounds, event)) items += event
+                if (items.size == limit || scanned >= limits.maxScannedPerPage) {
+                    next = HistoryCursor.Receipts(within.owner, query, index, sequence)
                 }
-                null
             }
-            if (verified is VerifiedScope.Evidence.Refused) verified.result else page(items, next)
         }
+        if (within.memo?.pinned?.containsKey(query) != true) {
+            when (val verified = pinned(within, bounds) { offer(it) }) {
+                is Pinned.Refused -> return verified.result
+                is Pinned.Verified -> Unit
+            }
+        } else {
+            // Already verified in this transaction: read the pinned positions from the continuation on.
+            var index = start.session
+            while (next == null && index < bounds.scope.highWater.size) {
+                val position = bounds.scope.highWater[index]
+                var after = if (index == start.session) start.afterSequence else -1L
+                do {
+                    val rows = view.prefixReceipts(position.session.value, after, position.sequence.value, CHUNK)
+                    for (row in rows) {
+                        val event = row.event ?: return scope.corrupt(row)
+                        after = event.ingestPosition.sequence.value
+                        offer(event)
+                    }
+                } while (next == null && rows.size == CHUNK)
+                index++
+            }
+        }
+        return page(items, next)
+    }
+
+    private sealed class Pinned {
+        class Verified(val minutes: Map<MinuteId, Int>) : Pinned()
+        class Refused(val result: HistoryResult<Nothing>) : Pinned()
+    }
+
+    /** The pinned scope of a specification, verified once per transaction in a verified context. */
+    private fun pinned(within: Boundary, bounds: DatasetSnapshotSpec,
+        receipt: (RawMarketEventEnvelope) -> Unit): Pinned {
+        val query = bounds.specFingerprint.hex
+        within.memo?.pinned?.get(query)?.let { return Pinned.Verified(it) }
+        val minutes = when (val verified = scope.pinned(within.view, bounds) { receipt(it); null }) {
+            is VerifiedScope.Evidence.Refused -> return Pinned.Refused(verified.result)
+            is VerifiedScope.Evidence.Verified -> verified.minutes
+        }
+        scope.providerConflicts(within.view, bounds.availabilityCutoff, { isPinned(bounds, it) }, { inBounds(bounds, it) })
+            ?.let { return Pinned.Refused(it) }
+        within.memo?.pinned?.put(query, minutes)
+        return Pinned.Verified(minutes)
     }
 
     /**
      * Canonical history by minute, reconstructed from the raw evidence inside the bounds. Every page first verifies the
      * pinned evidence and judges every minute of the scope against the stored revisions: a history that storage no longer
-     * establishes is a failure, never an older price or an empty page.
+     * establishes is a failure, never an older price or an empty page. [ReadGuarantee.BOUNDS_ONLY].
      */
     fun barHistory(bounds: DatasetSnapshotSpec, cursor: HistoryCursor? = null,
-        limit: Int = limits.maxPageSize): HistoryResult<HistoryPage<MinuteRevisions>> {
+        limit: Int = limits.maxPageSize): HistoryResult<HistoryPage<MinuteRevisions>> =
+        once { barHistory(it, bounds, cursor, limit) }
+
+    private fun barHistory(within: Boundary, bounds: DatasetSnapshotSpec, cursor: HistoryCursor?,
+        limit: Int): HistoryResult<HistoryPage<MinuteRevisions>> {
         val query = bounds.specFingerprint.hex
-        val start = if (cursor == null) HistoryCursor.Minutes(reader, query, 0, null, 0L)
-            else (cursor as? HistoryCursor.Minutes)?.takeIf { it.reader === reader && it.query == query } ?: return invalid()
+        val start = if (cursor == null) HistoryCursor.Minutes(within.owner, query, 0, null, 0L)
+            else (cursor as? HistoryCursor.Minutes)?.takeIf { it.owner === within.owner && it.query == query } ?: return invalid()
         if (!validPage(limit)) return invalid()
-        return reading { view ->
-            boundsProblem(view, bounds)?.let { return@reading it }
-            val minutes = when (val verified = scope.pinned(view, bounds) { null }) {
-                is VerifiedScope.Evidence.Refused -> return@reading verified.result
-                is VerifiedScope.Evidence.Verified -> verified.minutes
-            }
-            val series = seriesOf(bounds.scope)
-            val order = series.withIndex().associate { (index, pair) -> StoredSeriesKey.of(pair.first, pair.second) to index }
-            val items = ArrayList<MinuteRevisions>()
-            var next: HistoryCursor? = null
-            var scanned = 0
-            for (minute in minutes.keys.sortedWith(compareBy({ order.getValue(it.series) }, { it.second }, { it.nano }))) {
-                val replay = when (val judged = judge(view, bounds, minute, minutes.getValue(minute))) {
-                    is Judged.Refused -> return@reading judged.result
-                    is Judged.Replayed -> judged.replay
-                }
-                val index = order.getValue(minute.series)
-                val after = start.afterSecond
-                val follows = index > start.series || (index == start.series && (after == null || minute.second > after ||
-                    (minute.second == after && minute.nano > start.afterNano)))
-                if (next != null || !follows) continue
-                scanned++
-                val revisions = replay.bars.filter { contained(bounds, it) }
-                if (revisions.isNotEmpty()) {
-                    val (instrument, source) = series[index]
-                    items += MinuteRevisions(instrument, source, revisions.first().identity.startTime, frozenList(revisions))
-                }
-                if (items.size == limit || scanned >= limits.maxScannedPerPage) {
-                    next = HistoryCursor.Minutes(reader, query, index, minute.second, minute.nano)
-                }
-            }
-            unexplainedRevisions(view, bounds, minutes.keys)?.let { return@reading it }
-            page(items, next)
+        val view = within.view
+        boundsProblem(view, bounds)?.let { return it }
+        val minutes = when (val verified = pinned(within, bounds) { }) {
+            is Pinned.Refused -> return verified.result
+            is Pinned.Verified -> verified.minutes
         }
+        val series = seriesOf(bounds.scope)
+        val order = series.withIndex().associate { (index, pair) -> StoredSeriesKey.of(pair.first, pair.second) to index }
+        val items = ArrayList<MinuteRevisions>()
+        var next: HistoryCursor? = null
+        var scanned = 0
+        // Judged once per transaction: every minute of the scope, not only those of the page.
+        val judgeAll = within.memo?.judged?.contains(query) != true
+        for (minute in minutes.keys.sortedWith(compareBy({ order.getValue(it.series) }, { it.second }, { it.nano }))) {
+            val index = order.getValue(minute.series)
+            val after = start.afterSecond
+            val follows = index > start.series || (index == start.series && (after == null || minute.second > after ||
+                (minute.second == after && minute.nano > start.afterNano)))
+            val wanted = next == null && follows
+            if (!wanted && !judgeAll) continue
+            val replay = when (val judged = judge(view, bounds, minute, minutes.getValue(minute))) {
+                is Judged.Refused -> return judged.result
+                is Judged.Replayed -> judged.replay
+            }
+            if (!wanted) continue
+            scanned++
+            val revisions = replay.bars.filter { contained(bounds, it) }
+            if (revisions.isNotEmpty()) {
+                val (instrument, source) = series[index]
+                items += MinuteRevisions(instrument, source, revisions.first().identity.startTime, frozenList(revisions))
+            }
+            if (items.size == limit || scanned >= limits.maxScannedPerPage) {
+                next = HistoryCursor.Minutes(within.owner, query, index, minute.second, minute.nano)
+            }
+        }
+        if (judgeAll) {
+            unexplainedRevisions(view, bounds, minutes.keys)?.let { return it }
+            within.memo?.judged?.add(query)
+        }
+        return page(items, next)
     }
 
     private sealed class Judged {
@@ -255,12 +396,18 @@ class MarketHistoryRepository(private val reader: MarketDatasetReader, private v
         return bounds.scope.highWater.any { it.session.value == reference.sessionId && sequence <= it.sequence.value }
     }
 
+    private fun isPinned(bounds: DatasetSnapshotSpec, event: RawMarketEventEnvelope): Boolean =
+        bounds.scope.highWater.any { it.session == event.ingestPosition.session && event.ingestPosition.sequence <= it.sequence }
+
     /**
      * Selects and verifies a snapshot inside one read transaction: the whole dataset structurally, then the committed
      * session set and high-water marks, the evidence inside the bounds, its replay, and agreement between that replay and
      * the stored revisions. Anything that cannot be verified yields no snapshot, within the V1 limits of [VerifiedScope].
      */
-    fun capture(request: SnapshotRequest): HistoryResult<SnapshotHistory> {
+    fun capture(request: SnapshotRequest): HistoryResult<SnapshotHistory> = capture(request) { once(it) }
+
+    private fun capture(request: SnapshotRequest,
+        read: ((Boundary) -> HistoryResult<SnapshotHistory>) -> HistoryResult<SnapshotHistory>): HistoryResult<SnapshotHistory> {
         if (!supportedVersions(request.schemaVersion, request.parserVersion, request.canonicalizationVersion)) {
             return HistoryResult.Unavailable(HistoryUnavailableReason.UNSUPPORTED_VERSION)
         }
@@ -272,12 +419,13 @@ class MarketHistoryRepository(private val reader: MarketDatasetReader, private v
         if (wanted != null && wanted.size > limits.maxInstruments) {
             return HistoryResult.CapacityExceeded(HistoryCapacity.INSTRUMENTS)
         }
-        return reading { view -> captureWithin(view, request, sources, wanted) }
+        return read { captureWithin(it, request, sources, wanted) }
     }
 
-    private fun captureWithin(view: MarketReadView, request: SnapshotRequest, sources: Set<MarketSourceIdentity>,
+    private fun captureWithin(within: Boundary, request: SnapshotRequest, sources: Set<MarketSourceIdentity>,
         wanted: Set<MarketInstrumentIdentity>?): HistoryResult<SnapshotHistory> {
-        scope.dataset(view)?.let { return it }
+        val view = within.view
+        datasetProblem(within)?.let { return it }
         val included = ArrayList<SnapshotSession>()
         val others = ArrayList<SnapshotSession>()
         val empty = ArrayList<IngestSessionId>()
@@ -315,6 +463,9 @@ class MarketHistoryRepository(private val reader: MarketDatasetReader, private v
             is Selected.Receipts -> found.receipts
         }
         if (selected.isEmpty()) return HistoryResult.Unavailable(HistoryUnavailableReason.NO_MATCHING_EVIDENCE)
+        // The whole dataset was verified, so a conflicting identity is searched for wherever it is stored.
+        val positions = selected.mapTo(HashSet()) { it.ingestPosition }
+        scope.providerConflicts(view, cutoff, { true }, { it.ingestPosition in positions })?.let { return it }
         val instruments = wanted ?: selected.map { it.instrument }.toSet()
         if (instruments.size > limits.maxInstruments) return HistoryResult.CapacityExceeded(HistoryCapacity.INSTRUMENTS)
         if (selected.map { DatasetSourcePolicy.isCandidate(it.instrument, it.source) }.distinct().size > 1) {
@@ -335,9 +486,15 @@ class MarketHistoryRepository(private val reader: MarketDatasetReader, private v
         compareStored(view, spec, replays, log)?.let { return it }
         if (log.total > 0) return log.failure()
         val bars = replays.values.flatMap { it.bars }.filter { contained(spec, it) }
+        val attested = view.attestation
+        val anchor = attested?.let { trust ->
+            SnapshotAnchor(trust.generation, trust.headAt(trust.generation)
+                ?: return scope.failure(IntegrityFinding(IntegrityReason.TRUSTED_EVIDENCE_ALTERED)))
+        }
         val snapshot = MarketSnapshot(spec, view.schemaFingerprint, included, empty, selected.size,
-            rawEvidenceDigest(reader.datasetId, selected), bars.size, canonicalResultDigest(spec, bars))
-        return HistoryResult.Complete(SnapshotHistory(snapshot, selected, bars))
+            rawEvidenceDigest(reader.datasetId, selected), bars.size, canonicalResultDigest(spec, bars), anchor)
+        return HistoryResult.Complete(SnapshotHistory(snapshot, selected, bars, attested?.nativeEvidence != false,
+            anchor?.let { 0L }))
     }
 
     /** Every stored revision inside the bounds must be the replayed one, and every replayed one must be stored. */
@@ -396,39 +553,76 @@ class MarketHistoryRepository(private val reader: MarketDatasetReader, private v
      * Rebuilds a captured snapshot from its pinned sessions only and proves both digests. Receipts, sessions and
      * revisions added after capture cannot change the result. Stored revisions are not consulted.
      */
-    fun load(snapshot: MarketSnapshot): HistoryResult<SnapshotHistory> = reading { view ->
+    fun load(snapshot: MarketSnapshot): HistoryResult<SnapshotHistory> = once { load(it, snapshot) }
+
+    private fun load(within: Boundary, snapshot: MarketSnapshot): HistoryResult<SnapshotHistory> {
+        within.memo?.loaded?.get(snapshot.manifestFingerprint)?.let { return HistoryResult.Complete(it) }
+        val view = within.view
         val spec = snapshot.spec
         fun invalidSnapshot(reason: SnapshotInvalidReason) = HistoryResult.InvalidSnapshot(reason)
-        if (spec.datasetId != reader.datasetId) return@reading invalidSnapshot(SnapshotInvalidReason.WRONG_DATASET)
-        if (snapshot.schemaFingerprint != view.schemaFingerprint) return@reading invalidSnapshot(SnapshotInvalidReason.SCHEMA_CHANGED)
-        if (spec.scope.highWater != snapshot.sessions.map { IngestPosition(it.session, it.highWater) }) {
-            return@reading invalidSnapshot(SnapshotInvalidReason.MANIFEST_INCONSISTENT)
+        if (spec.datasetId != reader.datasetId) return invalidSnapshot(SnapshotInvalidReason.WRONG_DATASET)
+        if (snapshot.schemaFingerprint != view.schemaFingerprint) return invalidSnapshot(SnapshotInvalidReason.SCHEMA_CHANGED)
+        val attested = view.attestation
+        val anchor = snapshot.anchor
+        // A snapshot of a trusted dataset belongs only to a history that still holds the state it was captured from.
+        if (attested != null && (anchor == null || attested.headAt(anchor.generation) != anchor.head)) {
+            return invalidSnapshot(SnapshotInvalidReason.TRUSTED_LINEAGE_MISMATCH)
         }
-        boundsProblem(view, spec)?.let { return@reading it }
+        if (spec.scope.highWater != snapshot.sessions.map { IngestPosition(it.session, it.highWater) }) {
+            return invalidSnapshot(SnapshotInvalidReason.MANIFEST_INCONSISTENT)
+        }
+        boundsProblem(view, spec)?.let { return it }
         if (snapshot.sessions.any { view.session(it.session.value)?.source != it.source }) {
-            return@reading invalidSnapshot(SnapshotInvalidReason.MANIFEST_INCONSISTENT)
+            return invalidSnapshot(SnapshotInvalidReason.MANIFEST_INCONSISTENT)
         }
         val selected = when (val found = select(view, snapshot.sessions, spec.eventTimeRange, spec.availabilityCutoff,
             { inBounds(spec, it) }, { versioned(spec, it) })) {
-            is Selected.Refused -> return@reading found.result
+            is Selected.Refused -> return found.result
             is Selected.Receipts -> found.receipts
         }
         if (selected.size != snapshot.receiptCount || rawEvidenceDigest(reader.datasetId, selected) != snapshot.rawEvidenceDigest) {
-            return@reading invalidSnapshot(SnapshotInvalidReason.RAW_EVIDENCE_MISMATCH)
+            return invalidSnapshot(SnapshotInvalidReason.RAW_EVIDENCE_MISMATCH)
         }
+        val positions = selected.mapTo(HashSet()) { it.ingestPosition }
+        scope.providerConflicts(view, spec.availabilityCutoff, { isPinned(spec, it) }, { it.ingestPosition in positions })
+            ?.let { return it }
         val bars = ArrayList<CanonicalMarketBar>()
         for ((_, receipts) in minutesOf(selected)) {
             if (receipts.size > limits.maxMinuteEvidence) {
-                return@reading HistoryResult.CapacityExceeded(HistoryCapacity.MINUTE_EVIDENCE)
+                return HistoryResult.CapacityExceeded(HistoryCapacity.MINUTE_EVIDENCE)
             }
             val replay = MinuteGroupVerifier.replay(receipts, spec.availabilityCutoff)
-            if (replay.failed) return@reading invalidSnapshot(SnapshotInvalidReason.CANONICAL_MISMATCH)
+            if (replay.failed) return invalidSnapshot(SnapshotInvalidReason.CANONICAL_MISMATCH)
             bars += replay.bars.filter { contained(spec, it) }
         }
         if (bars.size != snapshot.barCount || canonicalResultDigest(spec, bars) != snapshot.canonicalDigest) {
-            return@reading invalidSnapshot(SnapshotInvalidReason.CANONICAL_MISMATCH)
+            return invalidSnapshot(SnapshotInvalidReason.CANONICAL_MISMATCH)
         }
-        HistoryResult.Complete(SnapshotHistory(snapshot, selected, bars))
+        val appended = if (attested == null || anchor == null) null else attested.generation - anchor.generation
+        val history = SnapshotHistory(snapshot, selected, bars, attested?.nativeEvidence != false, appended)
+        within.memo?.loaded?.put(snapshot.manifestFingerprint, history)
+        return HistoryResult.Complete(history)
+    }
+
+    /**
+     * Pages of the raw receipts of a snapshot, from its verified content: unlike [receipts], a receipt whose content or
+     * times changed since capture refuses the read. [ReadGuarantee.VERIFIED_SNAPSHOT].
+     */
+    fun verifiedReceipts(snapshot: MarketSnapshot, cursor: HistoryCursor? = null,
+        limit: Int = limits.maxPageSize): HistoryResult<HistoryPage<RawMarketEventEnvelope>> =
+        once { verifiedReceipts(it, snapshot, cursor, limit) }
+
+    private fun verifiedReceipts(within: Boundary, snapshot: MarketSnapshot, cursor: HistoryCursor?,
+        limit: Int): HistoryResult<HistoryPage<RawMarketEventEnvelope>> {
+        if (!validPage(limit)) return invalid()
+        return when (val loaded = load(within, snapshot)) {
+            is HistoryResult.Complete -> loaded.value.evidenceAsOf(snapshot.spec.availabilityCutoff, cursor, limit)
+            is HistoryResult.IntegrityFailure -> loaded
+            is HistoryResult.InvalidSnapshot -> loaded
+            is HistoryResult.CapacityExceeded -> loaded
+            is HistoryResult.Unavailable -> loaded
+            is HistoryResult.Partial -> invalid()
+        }
     }
 
     private sealed class Selected {
@@ -538,14 +732,7 @@ class MarketHistoryRepository(private val reader: MarketDatasetReader, private v
     private fun <T> reading(block: (MarketReadView) -> HistoryResult<T>): HistoryResult<T> =
         when (val read = reader.read(block)) {
             is MarketRead.Success -> read.value
-            is MarketRead.Failed -> HistoryResult.Unavailable(when (read.reason) {
-                MarketReaderFailure.MISSING -> HistoryUnavailableReason.DATASET_MISSING
-                MarketReaderFailure.BUSY -> HistoryUnavailableReason.DATASET_BUSY
-                MarketReaderFailure.CLOSED -> HistoryUnavailableReason.DATASET_CLOSED
-                MarketReaderFailure.UNSUPPORTED_SCHEMA, MarketReaderFailure.INCOMPATIBLE_SCHEMA,
-                MarketReaderFailure.WRONG_DATASET -> HistoryUnavailableReason.DATASET_INCOMPATIBLE
-                MarketReaderFailure.FAILURE -> HistoryUnavailableReason.DATASET_FAILURE
-            })
+            is MarketRead.Failed -> unreadable(read)
         }
 
     private fun validPage(limit: Int) = limit in 1..limits.maxPageSize

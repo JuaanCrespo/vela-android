@@ -21,7 +21,22 @@ internal interface MarketSqlReadSource {
     fun connect(): MarketSqlReadConnection
 }
 
-enum class MarketReaderFailure { MISSING, UNSUPPORTED_SCHEMA, INCOMPATIBLE_SCHEMA, WRONG_DATASET, BUSY, FAILURE, CLOSED }
+/** UNTRUSTED: the dataset opens but a trust gate refused the state a read saw. */
+enum class MarketReaderFailure { MISSING, UNSUPPORTED_SCHEMA, INCOMPATIBLE_SCHEMA, WRONG_DATASET, BUSY, FAILURE, CLOSED, UNTRUSTED }
+
+/** Why a dataset that opens cannot be answered from. Only datasets read through a trust gate report one. */
+enum class MarketTrustFailure {
+    /** The stored history ends before the state the trusted reference holds. */
+    ROLLED_BACK,
+    /** Rows the trusted history accounts for are not stored. */
+    EVIDENCE_MISSING,
+    /** Stored rows, or rows nothing accounts for, differ from the trusted history. */
+    EVIDENCE_ALTERED,
+    /** The reference is missing, unreadable, older than the data or of another dataset: nothing can be checked. */
+    UNVERIFIABLE,
+    /** A write is recorded as pending: what is stored is unresolved. */
+    RECONCILIATION_REQUIRED,
+}
 
 sealed class MarketReaderOpen {
     data class Opened(val reader: MarketDatasetReader) : MarketReaderOpen()
@@ -30,8 +45,26 @@ sealed class MarketReaderOpen {
 
 sealed class MarketRead<out T> {
     data class Success<T>(val value: T) : MarketRead<T>()
-    data class Failed(val reason: MarketReaderFailure) : MarketRead<Nothing>()
+    data class Failed(val reason: MarketReaderFailure, val trust: MarketTrustFailure? = null) : MarketRead<Nothing>()
 }
+
+/**
+ * What a trust gate established about the state one read transaction sees: its generation, the verified chain head of
+ * every generation up to it, and whether the dataset holds natively collected evidence.
+ */
+internal class MarketTrustAttestation(val generation: Long, private val heads: (Long) -> MarketFingerprint?,
+    val nativeEvidence: Boolean) {
+    /** null: no such generation in the verified history. */
+    fun headAt(generation: Long): MarketFingerprint? = heads(generation)
+}
+
+internal fun interface MarketReadGate {
+    /** Runs inside the read transaction, before anything is selected. Throws [MarketTrustException] to refuse. */
+    fun admit(query: (String, List<String?>) -> List<Map<String, String?>>): MarketTrustAttestation
+}
+
+internal class MarketTrustException(val failure: MarketTrustFailure, val detail: String) :
+    IllegalStateException("${failure.name}:$detail")
 
 /** Exact stored identity columns of one series. Equality is binary text equality, as in storage. */
 data class StoredSeriesKey(val provider: String, val feed: String, val sourceClass: String, val assetClass: String,
@@ -177,18 +210,26 @@ internal object ExactColumns {
  * Explicitly opened read access to one dataset: typed, bounded reads only. No append, schema creation, repair or
  * caller supplied SQL. The caller closes it.
  */
-class MarketDatasetReader private constructor(private val sql: MarketSqlReadConnection, val datasetId: DatasetId) :
-    AutoCloseable {
+class MarketDatasetReader private constructor(private val sql: MarketSqlReadConnection, val datasetId: DatasetId,
+    private val format: MarketStorageFormat, private val gate: MarketReadGate?) : AutoCloseable {
     private var closed = false
 
     companion object {
-        internal fun open(source: MarketSqlReadSource, datasetId: DatasetId): MarketReaderOpen {
+        internal fun open(source: MarketSqlReadSource, datasetId: DatasetId): MarketReaderOpen =
+            open(source, datasetId, MarketStorageFormat.V1, null)
+
+        /**
+         * Opening checks the format and the identity only. A gate judges the state each later read sees, inside that
+         * read's transaction.
+         */
+        internal fun open(source: MarketSqlReadSource, datasetId: DatasetId, format: MarketStorageFormat,
+            gate: MarketReadGate?): MarketReaderOpen {
             val reader = try {
                 if (!source.exists()) return MarketReaderOpen.Unavailable(MarketReaderFailure.MISSING)
-                MarketDatasetReader(source.connect(), datasetId)
+                MarketDatasetReader(source.connect(), datasetId, format, gate)
             } catch (failure: MarketStorageException) { return MarketReaderOpen.Unavailable(reasonFor(failure.code)) }
             catch (_: Exception) { return MarketReaderOpen.Unavailable(MarketReaderFailure.FAILURE) }
-            return when (val probe = reader.read { }) {
+            return when (val probe = reader.run(gated = false) { }) {
                 is MarketRead.Success -> MarketReaderOpen.Opened(reader)
                 is MarketRead.Failed -> { reader.close(); MarketReaderOpen.Unavailable(probe.reason) }
             }
@@ -209,15 +250,22 @@ class MarketDatasetReader private constructor(private val sql: MarketSqlReadConn
      * returns stored rows selected by their values, which is not a historical answer. Only the history package, whose
      * public reads verify their scope first, uses it.
      */
-    internal fun <T> read(block: (MarketReadView) -> T): MarketRead<T> = synchronized(sql) {
+    internal fun <T> read(block: (MarketReadView) -> T): MarketRead<T> = run(gated = true, block)
+
+    private fun <T> run(gated: Boolean, block: (MarketReadView) -> T): MarketRead<T> = synchronized(sql) {
         if (closed) return MarketRead.Failed(MarketReaderFailure.CLOSED)
         try {
             MarketRead.Success(sql.readTransaction {
-                MarketDatasetSchema.verify(VerificationOnly(sql))
-                val view = MarketReadView(sql)
-                try { view.verifyDataset(datasetId); block(view) } finally { view.expire() }
+                format.verifySchema(VerificationOnly(sql))
+                val view = MarketReadView(sql, format)
+                try {
+                    view.verifyDataset(datasetId)
+                    if (gated) view.attestation = gate?.admit { text, arguments -> sql.query(text, arguments) }
+                    block(view)
+                } finally { view.expire() }
             })
-        } catch (failure: MarketStorageException) { MarketRead.Failed(reasonFor(failure.code)) }
+        } catch (failure: MarketTrustException) { MarketRead.Failed(MarketReaderFailure.UNTRUSTED, failure.failure) }
+        catch (failure: MarketStorageException) { MarketRead.Failed(reasonFor(failure.code)) }
         catch (_: Exception) { MarketRead.Failed(MarketReaderFailure.FAILURE) }
     }
 
@@ -238,13 +286,18 @@ class MarketDatasetReader private constructor(private val sql: MarketSqlReadConn
  * that selects by stored values leaves out a row whose damaged values no longer match, so its rows state nothing about
  * completeness.
  */
-internal class MarketReadView internal constructor(private val sql: MarketSqlReadConnection) {
+internal class MarketReadView internal constructor(private val sql: MarketSqlReadConnection,
+    private val format: MarketStorageFormat) {
     private var active = true
     private val columnCache = HashMap<String, List<ExactColumns.Column>>()
     internal fun expire() { active = false }
 
-    val schemaFingerprint: String = MarketDatasetSchema.fingerprint
-    val databaseVersion: Int = MarketDatasetSchema.VERSION
+    val schemaFingerprint: String = format.schemaFingerprint
+    val databaseVersion: Int = format.userVersion
+
+    /** Not null only when this read passed a trust gate. */
+    var attestation: MarketTrustAttestation? = null
+        internal set
 
     private fun query(text: String, arguments: List<String?> = emptyList()): List<Map<String, String?>> {
         demand(active, MarketStorageError.CLOSED, "VIEW_EXPIRED")
@@ -256,9 +309,11 @@ internal class MarketReadView internal constructor(private val sql: MarketSqlRea
         return limit.toString()
     }
 
+    /** The V1 columns of a table, which the row codec reads. A later format's own columns are judged by its gate. */
     private fun columns(table: String): List<ExactColumns.Column> = columnCache.getOrPut(table) {
         query("SELECT name,type FROM pragma_table_info(?)", listOf(table))
             .map { ExactColumns.Column(it.text("name"), it.text("type") == "INTEGER") }
+            .filterNot { it.name in format.extraColumns(table) }
             .also { demand(it.isNotEmpty(), MarketStorageError.INCOMPATIBLE_SCHEMA, "COLUMNS") }
     }
 
@@ -276,8 +331,8 @@ internal class MarketReadView internal constructor(private val sql: MarketSqlRea
         val metadata = query("SELECT ${list("market_metadata")} FROM market_metadata LIMIT 2").singleOrNull()
             ?.let { exact("market_metadata", it) }
         val values = metadata?.values
-        demand(metadata != null && metadata.readable && values != null && values["format"] == MarketDatasetSchema.FORMAT &&
-            values["db_version"] == "1" && values["schema_fingerprint"] == MarketDatasetSchema.fingerprint,
+        demand(metadata != null && metadata.readable && values != null && values["format"] == format.formatName &&
+            values["db_version"] == format.userVersion.toString() && values["schema_fingerprint"] == format.schemaFingerprint,
             MarketStorageError.INCOMPATIBLE_SCHEMA, "METADATA")
         demand(values?.get("dataset_id") == datasetId.value, MarketStorageError.WRONG_DATASET)
     }
@@ -389,6 +444,16 @@ internal class MarketReadView internal constructor(private val sql: MarketSqlRea
     fun providerIdentityConflict(identity: MarketFingerprint, content: MarketFingerprint): Boolean =
         query("SELECT content_fp FROM raw_receipts WHERE event_identity_kind='PROVIDER_ID' AND event_identity_fp=? AND content_fp<>? LIMIT 1",
             listOf(identity.hex, content.hex)).isNotEmpty()
+
+    /**
+     * Receipts whose provider native identity is stored with more than one content, in session and sequence order. A
+     * repeated receipt of the same content is not one, and a receipt without a provider identity never is.
+     */
+    fun conflictingProviderReceipts(limit: Int): List<StoredReceiptRow> =
+        query("SELECT ${list("raw_receipts")} FROM raw_receipts WHERE raw_receipts.event_identity_kind='PROVIDER_ID' " +
+            "AND raw_receipts.event_identity_fp IN (SELECT event_identity_fp FROM raw_receipts " +
+            "WHERE event_identity_kind='PROVIDER_ID' GROUP BY event_identity_fp HAVING COUNT(DISTINCT content_fp)>1) " +
+            "ORDER BY raw_receipts.session_id,raw_receipts.sequence LIMIT ?", listOf(bounded(limit))).map(::receiptRow)
 
     /** [after] must be a series with a readable identity. */
     fun seriesPage(after: StoredSeriesKey?, limit: Int): List<StoredSeriesKey> {

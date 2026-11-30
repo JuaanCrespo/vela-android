@@ -22,7 +22,7 @@ class CollectorIsolationTest {
     @Test fun `collector cannot name storage canonical revisions or the ingestor`() {
         val collector = sources("collector")
         assertEquals(setOf("CollectorModels.kt", "CollectorStateMachine.kt", "OfflineCollectorSession.kt",
-            "OfflineMarketCollector.kt"), collector.map { it.name }.toSet())
+            "OfflineMarketCollector.kt", "TimeAdmission.kt"), collector.map { it.name }.toSet())
         val allowed = listOf("com.vela.android.lab.core.marketdataset.domain.", "com.vela.android.lab.core.marketdataset.quality.",
             "com.vela.android.lab.core.marketdataset.ingestion.")
         for (file in collector) {
@@ -53,8 +53,9 @@ class CollectorIsolationTest {
     }
 
     @Test fun `no application code constructs or references the collector`() {
-        val own = File(dataset, "collector")
-        main.walkTopDown().filter { it.extension == "kt" && !it.toPath().startsWith(own.toPath()) }.forEach {
+        // Since 3.a.7 the durable path composes it, and the Android adapters supply its clock.
+        val own = listOf("collector", "durable", "android").map { File(dataset, it).toPath() }
+        main.walkTopDown().filter { file -> file.extension == "kt" && own.none { file.toPath().startsWith(it) } }.forEach {
             assertFalse(Regex("marketdataset\\.collector|OfflineMarketCollector|StoreBackedEvidenceWriter\\(")
                 .containsMatchIn(it.readText()) && it.name != "StoreBackedEvidenceWriter.kt", it.name)
         }
@@ -104,6 +105,6 @@ class CollectorIsolationTest {
         assertTrue(schema.contains("const val VERSION = 1"))
         assertTrue(File(main, "com/vela/android/lab/db/room/VelaDatabase.kt").readText().contains("version = 9,"))
         assertFalse(File(app, "schemas/com.vela.android.lab.db.room.VelaDatabase/10.json").exists())
-        assertEquals(6, sources("storage").size)
+        assertEquals(7, sources("storage").size)
     }
 }

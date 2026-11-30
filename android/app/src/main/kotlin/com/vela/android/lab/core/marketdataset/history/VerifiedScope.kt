@@ -104,6 +104,34 @@ internal class VerifiedScope(private val limits: HistoryLimits) {
         return Evidence.Verified(minutes)
     }
 
+    /**
+     * Provider native identity conflicts among the receipts of a scope that the cutoff can see. Any such conflict that
+     * involves a selected receipt refuses the read: which content the provider meant cannot be known. Repeated receipts
+     * of one content, and receipts without a provider identity, are never a conflict. The receipts must have been
+     * verified in this read transaction.
+     */
+    fun providerConflicts(view: MarketReadView, cutoff: MarketTimestamp, inScope: (RawMarketEventEnvelope) -> Boolean,
+        selected: (RawMarketEventEnvelope) -> Boolean): HistoryResult<Nothing>? {
+        val rows = view.conflictingProviderReceipts(MarketReadView.MAX_ROWS_PER_QUERY)
+        if (rows.isEmpty()) return null
+        val visible = ArrayList<RawMarketEventEnvelope>()
+        for (row in rows) {
+            val event = row.event ?: return corrupt(row)
+            if (inScope(event) && MarketAvailability.isVisible(event.availableAt, cutoff)) visible += event
+        }
+        // More rows than one query holds cannot all be judged, so none of the scope is called clean.
+        val unjudged = rows.size == MarketReadView.MAX_ROWS_PER_QUERY
+        val log = FindingLog(limits.maxRetainedFindings)
+        for (group in visible.groupBy { it.eventIdentity }.values) {
+            if (group.map { it.contentFingerprint }.distinct().size > 1 && (unjudged || group.any(selected))) {
+                log.add(MinuteGroupVerifier.finding(IntegrityReason.PROVIDER_ID_CONFLICT, group.firstOrNull(selected)
+                    ?: group.first()))
+            }
+        }
+        if (unjudged && log.total == 0L) log.add(IntegrityFinding(IntegrityReason.PROVIDER_ID_CONFLICT))
+        return if (log.total > 0) log.failure() else null
+    }
+
     /** Every revision that cites a receipt of this prefix must still be exactly what those receipts support. */
     private fun citedRevisions(view: MarketReadView, position: IngestPosition): HistoryResult<Nothing>? {
         var after: String? = null

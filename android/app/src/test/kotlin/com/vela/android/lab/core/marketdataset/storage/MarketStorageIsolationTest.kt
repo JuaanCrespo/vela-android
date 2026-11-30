@@ -10,7 +10,7 @@ class MarketStorageIsolationTest {
     private val root = File(main, "com/vela/android/lab/core/marketdataset")
     @Test fun `storage is separate with one explicit Android opening entry and no runtime wiring`() {
         val storage = File(root, "storage").walkTopDown().filter { it.extension == "kt" }.toList()
-        assertEquals(6, storage.size) // 3.a.3 files plus the 3.a.6 read-only reader.
+        assertEquals(7, storage.size) // 3.a.3 files, the 3.a.6 read-only reader and the 3.a.7 V2 schema.
         storage.forEach { source ->
             assertFalse(Regex("data\\.paper|ExecutionReferencePrice|authorization|RiskCore|db\\.room|MarketDataRepository|market_bars_1m|okhttp|retrofit|WorkManager|AlarmManager|ViewModel|Instant\\.now|currentTimeMillis|nanoTime|UUID\\.randomUUID").containsMatchIn(source.readText()), source.name)
             if (source.name != "AndroidMarketDatasetDatabase.kt") assertFalse(Regex("(?m)^import android\\.").containsMatchIn(source.readText()), source.name)

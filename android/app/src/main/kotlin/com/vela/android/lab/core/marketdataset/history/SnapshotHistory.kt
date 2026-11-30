@@ -12,7 +12,13 @@ enum class SourceEligibility { REAL_PROVIDER_CANDIDATE, EXCLUDED_FROM_REAL_LEARN
  * see exactly what the cutoff sees.
  */
 class SnapshotHistory internal constructor(val snapshot: MarketSnapshot, evidence: List<RawMarketEventEnvelope>,
-    bars: List<CanonicalMarketBar>) {
+    bars: List<CanonicalMarketBar>, nativeEvidence: Boolean = true,
+    /**
+     * Operations the trusted history gained between the state the snapshot was captured from and the state it was read
+     * in: 0 means it is the current state, more means it is an earlier one that later writes extended. null for a
+     * dataset without a trusted reference.
+     */
+    val appendedSince: Long? = null) {
 
     /** Pinned raw evidence in replay order: availability, receipt time, session, sequence. */
     val evidence: List<RawMarketEventEnvelope> = frozenList(evidence.sortedWith(compareBy({ it.availableAt },
@@ -21,8 +27,12 @@ class SnapshotHistory internal constructor(val snapshot: MarketSnapshot, evidenc
     /** Canonical revisions at the snapshot cutoff, for bars wholly inside the event range. */
     val bars: List<CanonicalMarketBar> = frozenList(bars.sortedWith(BAR_ORDER))
 
+    /** Every answer of this object comes from the content its two digests name. */
+    val guarantee: ReadGuarantee get() = ReadGuarantee.VERIFIED_SNAPSHOT
+
+    /** Evidence imported from another dataset is excluded whatever its source claims. */
     val sourceEligibility: SourceEligibility =
-        if (this.evidence.all { DatasetSourcePolicy.isCandidate(it.instrument, it.source) })
+        if (nativeEvidence && this.evidence.all { DatasetSourcePolicy.isCandidate(it.instrument, it.source) })
             SourceEligibility.REAL_PROVIDER_CANDIDATE else SourceEligibility.EXCLUDED_FROM_REAL_LEARNING
 
     /** This phase grants no training authorization to any snapshot. */

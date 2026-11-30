@@ -3,7 +3,7 @@ package com.vela.android.lab.core.marketdataset.quality
 import com.vela.android.lab.core.marketdataset.domain.*
 
 /**
- * Quality policy V4. Pure: the same input, cutoff and boundary always give an equal report.
+ * Quality policy V5. Pure: the same input, cutoff and boundary always give an equal report.
  * It never promotes a bar to FINAL, fills a missing minute, or grants training or trading permission.
  *
  * V2 differs from V1: availability clock regressions are reported and degrade; truncated refusal detail is flagged
@@ -14,11 +14,13 @@ import com.vela.android.lab.core.marketdataset.domain.*
  * contradicts the claimed times, gives no counts. Contradictory claimed times are reported and degrade.
  *
  * V4 differs from V3: a delivery of unknown persistence is its own count, never a rejection; a refusal made because
- * reconciliation is pending, or a session ending while its writer is blocked, leaves the report UNKNOWN. Results of
- * earlier versions are not reproduced by this version.
+ * reconciliation is pending, or a session ending while its writer is blocked, leaves the report UNKNOWN.
+ *
+ * V5 differs from V4: a session whose processing failed closed reads UNKNOWN with no counts and no coverage, and input
+ * refused by a trusted time check is reported. Results of earlier versions are not reproduced by this version.
  */
 object DatasetQualityEvaluator {
-    val POLICY_VERSION = QualityPolicyVersion(4)
+    val POLICY_VERSION = QualityPolicyVersion(5)
     private const val MINUTE = 60L
 
     /**
@@ -84,7 +86,8 @@ object DatasetQualityEvaluator {
         val signals = noted.filter { happened(it.position, it.at) || it.position in deliveries }
         val truncated = input.firstUnrecordedAt?.let { happened(input.firstUnrecordedPosition, it) } == true
         val detailTruncated = decided.any { it.rejectedBarsTruncated }
-        val unconfirmed = decided.any { it.reason in UNCONFIRMED } ||
+        val aborted = input.processingAborted
+        val unconfirmed = aborted || decided.any { it.reason in UNCONFIRMED } ||
             signals.any { it.kind == ObservedSignalKind.RECONCILIATION_PENDING }
         val receipts = decided.filter { it.disposition == ObservedDisposition.COMMITTED }
             .flatMap { it.receipts }.filter { cutoff == null || it.availableAt <= cutoff }
@@ -114,6 +117,7 @@ object DatasetQualityEvaluator {
             }
         }
         if (truncated) reasons += QualityReason.SESSION_CAPACITY
+        if (aborted) reasons += QualityReason.PROCESSING_ABORTED
         repeat(if (contradicted) maxOf(backwards, 1) else backwards) {
             reasons += QualityReason.OBSERVATION_ORDER_INCONSISTENT
         }
@@ -143,7 +147,7 @@ object DatasetQualityEvaluator {
             frame.disposition == ObservedDisposition.REJECTED && frame.reason?.let(predicate) == true
         }.toLong()
         fun signalCount(kind: ObservedSignalKind) = signals.count { it.kind == kind }.toLong()
-        val observed = if (truncated || contradicted) null else ObservedInput(
+        val observed = if (truncated || contradicted || aborted) null else ObservedInput(
             dataFrames = visible.size - frames(ObservedDisposition.CONTROL),
             committedFrames = frames(ObservedDisposition.COMMITTED),
             controlFrames = frames(ObservedDisposition.CONTROL),
@@ -163,7 +167,8 @@ object DatasetQualityEvaluator {
         )
 
         val limitations = limitations(input, receipts, open = ended == null, truncated = truncated, detail = detailTruncated) +
-            if (contradicted) listOf(QualityLimitation.HISTORICAL_ACCOUNTING_UNAVAILABLE) else emptyList()
+            (if (contradicted) listOf(QualityLimitation.HISTORICAL_ACCOUNTING_UNAVAILABLE) else emptyList()) +
+            (if (aborted) listOf(QualityLimitation.PROCESSING_ABORTED) else emptyList())
         return DatasetQualityReport(POLICY_VERSION, input.sessionId, input.source, input.assetClass, frozenList(symbols),
             input.startedAt, activation?.takeIf { happened(input.activatedPosition, it) }, ended, cutoff, status, persisted,
             observed, frozenList(coverage), frozenList(issues), frozenList(limitations), detailTruncated, boundary)

@@ -30,7 +30,7 @@ internal fun OfflineCollectorSession.assertBalanced() {
     val snapshot = snapshot()
     with(snapshot.counters) {
         assertEquals(offered, committedFrames + controlFrames + rejectedFrames + overflowFrames + discardedFrames +
-            outsideCollectionFrames + reconciliationFrames + unconfirmedFrames + snapshot.pendingFrames)
+            outsideCollectionFrames + reconciliationFrames + unconfirmedFrames + abortedFrames + snapshot.pendingFrames)
     }
 }
 

@@ -17,7 +17,7 @@ internal object VelaDataQualityPresentation {
     private val text = VelaStatusOverviewContent.Quality
     /** What is stored could not be confirmed, or a write waits for that confirmation. */
     private val persistence = setOf(QualityReason.PERSISTENCE_UNCONFIRMED, QualityReason.PERSISTENCE_RECONCILIATION_REQUIRED,
-        QualityReason.RECONCILIATION_PENDING)
+        QualityReason.RECONCILIATION_PENDING, QualityReason.PROCESSING_ABORTED)
 
     fun from(report: DatasetQualityReport?): DataQualityUiState {
         if (report == null) {

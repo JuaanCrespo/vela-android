@@ -30,7 +30,7 @@ class DatasetQualityEvaluatorTest {
             assertEquals(DatasetQualityStatus.NO_DATA, report.status)
             assertEquals(0L, report.persisted!!.receipts); assertNull(report.persisted!!.highestSequence)
             assertEquals(0L, report.coverage.single().observedMinutes)
-            assertEquals(QualityPolicyVersion(4), report.policyVersion)
+            assertEquals(QualityPolicyVersion(5), report.policyVersion)
         }
         val control = evaluate(input(listOf(ObservedFrame(at(60), ObservedDisposition.CONTROL))))
         assertEquals(DatasetQualityStatus.NO_DATA, control.status)

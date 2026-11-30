@@ -58,6 +58,17 @@ enum class QualityReason(val category: QualityCategory, val degrades: Boolean = 
     OBSERVATION_ORDER_INCONSISTENT(QualityCategory.TIMING),
     /** Not stored: refused because an earlier write is unconfirmed or needs reconciliation. */
     RECONCILIATION_PENDING(QualityCategory.STORAGE_CONFLICT),
+    /** Processing failed while input was being decided: what happened to it is not established. */
+    PROCESSING_ABORTED(QualityCategory.LIFECYCLE),
+    /** Refused because there was no usable trusted time to judge it with. */
+    TRUSTED_TIME_UNAVAILABLE(QualityCategory.TIMING),
+    RECEIPT_TIME_NOT_ADMITTED(QualityCategory.TIMING),
+    AVAILABILITY_TIME_NOT_ADMITTED(QualityCategory.TIMING),
+    EVENT_TIME_NOT_ADMITTED(QualityCategory.TIMING),
+    /** The writer's own time check refused it. */
+    CLOCK_NOT_ADMITTED(QualityCategory.TIMING),
+    /** Not stored: the dataset has no room within what its verifiers accept. */
+    DATASET_CAPACITY(QualityCategory.OVERFLOW),
 }
 
 data class QualityIssueCount(val reason: QualityReason, val count: Long)
@@ -113,6 +124,8 @@ enum class QualityLimitation {
     UNKNOWN_OBSERVATION_BOUNDARY,
     /** Receipt times and availability are taken as declared; no trusted clock admits or rejects them. */
     TIME_CLAIMS_NOT_VERIFIED,
+    /** Processing failed closed: no count and no coverage can be trusted. */
+    PROCESSING_ABORTED,
 }
 
 /**

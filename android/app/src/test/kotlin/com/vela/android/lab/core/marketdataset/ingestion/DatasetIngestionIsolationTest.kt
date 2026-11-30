@@ -10,15 +10,17 @@ class DatasetIngestionIsolationTest {
     private val root = File(main, "com/vela/android/lab/core/marketdataset/ingestion")
     @Test fun `new ingestion is explicit offline pure and has no operational consumers`() {
         val sources = root.walkTopDown().filter { it.extension == "kt" }.toList()
-        assertEquals(7, sources.size) // 3.a.4 sources plus the 3.a.5 writer contract and its store-backed writer.
+        // 3.a.4 sources, the 3.a.5 writer contract and its writer, and the admission rules 3.a.7 shares between writers.
+        assertEquals(8, sources.size)
         sources.forEach {
             val text = it.readText().replace("com.vela.android.lab.", "vela.")
             assertFalse(Regex("androidx?\\.|okhttp|retrofit|java\\.net|java\\.io|java\\.nio|db\\.room|data\\.paper|data\\.market|VelaLabApplication|WorkManager|AlarmManager|ViewModel").containsMatchIn(text), it.name)
             assertFalse(Regex("Instant\\.now|System\\.(currentTimeMillis|nanoTime)|UUID|Random|\\bDouble\\b|\\bFloat\\b|toDouble\\(|getDouble\\(|toEpochMilli|JSONObject|JSONArray|launch\\s*\\{|async\\s*\\{").containsMatchIn(text), it.name)
         }
-        // The only consumers are the unwired collector and the read-only history package, which uses the pure
-        // canonicalizer; CollectorIsolationTest and MarketHistoryIsolationTest restrict what each may use.
-        val consumers = listOf("collector", "history").map { File(main, "com/vela/android/lab/core/marketdataset/$it") }
+        // The only consumers are the unwired collector, the read-only history package, which uses the pure
+        // canonicalizer, and since 3.a.7 the unwired durable path and its Android factory.
+        val consumers = listOf("collector", "history", "durable", "android")
+            .map { File(main, "com/vela/android/lab/core/marketdataset/$it") }
         main.walkTopDown().filter { file -> file.extension == "kt" && !file.toPath().startsWith(root.toPath()) &&
             consumers.none { file.toPath().startsWith(it.toPath()) } }.forEach {
             assertFalse(it.readText().contains("marketdataset.ingestion"), "Unexpected runtime consumer: ${it.name}")

@@ -63,6 +63,10 @@ enum class EvidenceRejection(val endsSession: Boolean = false) {
     PERSISTENCE_UNCONFIRMED(true),
     /** Refused without touching storage: an earlier outcome is unconfirmed or needs reconciliation. */
     RECONCILIATION_PENDING(true),
+    /** A declared or event time lies beyond what the writer's trusted time admits. Nothing was stored or rewritten. */
+    CLOCK_NOT_ADMITTED,
+    /** The dataset has no room within what its verifiers accept. Nothing was stored. */
+    DATASET_CAPACITY(true),
 }
 
 /** What is known about durable storage after a write. Unknown is never a rollback. */
@@ -118,4 +122,27 @@ interface ValidatedEvidenceWriter {
     /** One frame, all or nothing. Element i receives sequence firstSequence + i. */
     fun write(session: IngestSessionId, firstSequence: IngestSequence, inputOrdinal: Int, text: String,
         receivedAt: MarketTimestamp, availableAt: MarketTimestamp): EvidenceWriteResult
+}
+
+/** One delivery of a batch: wire text and the receipt coordinates the caller declared. */
+class EvidenceDelivery(val inputOrdinal: Int, val text: String, val receivedAt: MarketTimestamp,
+    val availableAt: MarketTimestamp) {
+    override fun toString(): String = "EvidenceDelivery(ordinal=$inputOrdinal, chars=${text.length})"
+}
+
+/** A writer that can commit several deliveries of one session in one atomic transaction. */
+interface BatchEvidenceWriter : ValidatedEvidenceWriter {
+    /** Receipts one batch may hold. A caller offers no more than this. */
+    val maxBatchReceipts: Int
+
+    /**
+     * Deliveries are judged in order, each as [write] would judge it after the accepted ones before it. Accepted ones
+     * take consecutive sequences from [firstSequence] and are committed together: all of them or none, so one unknown
+     * commit makes every accepted delivery unconfirmed. A refused delivery takes no sequence.
+     *
+     * The answer has one entry per delivery. null: not attempted, because an earlier delivery ended the session, the
+     * batch was full or the write was withdrawn before it was announced; nothing of it was stored.
+     */
+    fun writeBatch(session: IngestSessionId, firstSequence: IngestSequence,
+        deliveries: List<EvidenceDelivery>): List<EvidenceWriteResult?>
 }

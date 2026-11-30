@@ -356,6 +356,12 @@ private fun MarketSection(
                 onRemove = actions.watchlistRemove,
             )
         }
+        // UX-04: no collector is wired, so nothing is known about readiness and nothing can be started or stopped.
+        VelaCollectionReadinessSection(
+            model = VelaCollectionReadinessPresentation.withoutCollector(),
+            onStart = null,
+            onStop = null,
+        )
         // UX-03: no application reader exists yet, so there is no outcome and no query callback.
         VelaMarketHistorySection(
             present = { from, to -> VelaMarketHistoryPresentation.model(from, to, outcome = null, readerConnected = false) },

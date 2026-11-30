@@ -295,40 +295,63 @@ class StrictIdentityTest {
         }
     }
 
-    @Test fun `B6 a database whose stored text is not UTF-8 is refused`() {
-        val file = temp.resolve("utf16.db")
+    /**
+     * A V1 database in UTF-16, built from outside: since 3.a.7 (N13) the writing store refuses that encoding too, so it
+     * can no longer create the fixture itself.
+     */
+    private fun utf16Database(name: String, dataset: DatasetId): java.nio.file.Path {
+        val file = temp.resolve("$name.db")
         DriverManager.getConnection("jdbc:sqlite:${file.toAbsolutePath()}").use { connection ->
             connection.createStatement().use {
-                it.execute("PRAGMA encoding='UTF-16le'"); it.execute("CREATE TABLE seed(x)"); it.execute("DROP TABLE seed")
+                it.execute("PRAGMA encoding='UTF-16le'")
+                MarketDatasetSchema.statements.forEach { statement -> it.execute(statement) }
+                it.execute("INSERT INTO market_metadata VALUES(1,'${MarketDatasetSchema.FORMAT}',1,'${dataset.value}'," +
+                    "'${MarketDatasetSchema.fingerprint}')")
+                it.execute("PRAGMA user_version=1")
             }
         }
-        val rig = rig("utf16")
-        assertEquals("UTF-16le", rig.sql.query("PRAGMA encoding").single().values.single())
+        return file
+    }
+
+    private fun writerRefusal(file: java.nio.file.Path, dataset: DatasetId) =
+        storeError(MarketStorageError.INCOMPATIBLE_SCHEMA) { MarketDatasetStore.open(JdbcMarketConnection(file), dataset) }
+
+    @Test fun `B6 a database whose stored text is not UTF-8 is refused`() {
+        val file = utf16Database("utf16", historyDataset)
+        val source = JdbcReadSource(file)
+        JdbcMarketConnection(file).use {
+            assertEquals("UTF-16le", it.query("PRAGMA encoding").single().values.single())
+        }
         assertEquals(MarketReaderOpen.Unavailable(MarketReaderFailure.INCOMPATIBLE_SCHEMA),
-            MarketDatasetReader.open(rig.source, historyDataset))
+            MarketDatasetReader.open(source, historyDataset))
+        assertEquals("ENCODING", writerRefusal(file, historyDataset).diagnostic)
     }
 
     @Test fun `B6 another encoding is refused even when its stored metadata bytes spell the expected text`() {
         // A UTF-16 database can hold characters whose bytes are exactly the expected UTF-8 text.
         val dataset = DatasetId("utf16-bytes1")
-        val file = temp.resolve("utf16-spelled.db")
+        val file = utf16Database("utf16-spelled", dataset)
+        val expected = listOf("format" to MarketDatasetSchema.FORMAT, "dataset_id" to dataset.value,
+            "schema_fingerprint" to MarketDatasetSchema.fingerprint)
+        fun hex(value: String) = value.toByteArray(Charsets.UTF_8).joinToString("") { "%02X".format(it) }
         DriverManager.getConnection("jdbc:sqlite:${file.toAbsolutePath()}").use { connection ->
-            connection.createStatement().use {
-                it.execute("PRAGMA encoding='UTF-16le'"); it.execute("CREATE TABLE seed(x)"); it.execute("DROP TABLE seed")
+            val triggers = MarketDatasetSchema.triggers.filter { it.value.contains(" ON market_metadata ") }
+            connection.createStatement().use { s ->
+                triggers.keys.forEach { s.execute("DROP TRIGGER $it") }
+                try {
+                    s.executeUpdate("UPDATE market_metadata SET " +
+                        expected.joinToString { (column, value) -> "$column=CAST(X'${hex(value)}' AS TEXT)" })
+                } finally { triggers.values.forEach { s.execute(it) } }
             }
         }
-        HistoryRig(temp, "utf16-spelled", dataset).use { rig ->
-            val expected = listOf("format" to MarketDatasetSchema.FORMAT, "dataset_id" to dataset.value,
-                "schema_fingerprint" to MarketDatasetSchema.fingerprint)
-            fun hex(value: String) = value.toByteArray(Charsets.UTF_8).joinToString("") { "%02X".format(it) }
-            rig.tamper("market_metadata", "UPDATE market_metadata SET " +
-                expected.joinToString { (column, value) -> "$column=CAST(X'${hex(value)}' AS TEXT)" })
+        JdbcMarketConnection(file).use { sql ->
             for ((column, value) in expected) {
-                assertEquals(hex(value), rig.sql.query("SELECT hex($column) AS stored FROM market_metadata").single()["stored"])
+                assertEquals(hex(value), sql.query("SELECT hex($column) AS stored FROM market_metadata").single()["stored"])
             }
-            assertEquals(MarketReaderOpen.Unavailable(MarketReaderFailure.INCOMPATIBLE_SCHEMA),
-                MarketDatasetReader.open(rig.source, dataset))
         }
+        assertEquals(MarketReaderOpen.Unavailable(MarketReaderFailure.INCOMPATIBLE_SCHEMA),
+            MarketDatasetReader.open(JdbcReadSource(file), dataset))
+        assertEquals("ENCODING", writerRefusal(file, dataset).diagnostic)
     }
 
     @Test fun `B6 text is read exactly up to the byte bound and refused unloaded beyond it`() {

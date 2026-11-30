@@ -15,6 +15,12 @@ data class SnapshotRequest(
     val canonicalizationVersion: CanonicalizationVersion,
 )
 
+/**
+ * The trusted state a snapshot was captured from. Loading requires the trusted history to hold exactly this chain head
+ * at this generation: later legitimate writes keep it, a rollback or another history does not.
+ */
+data class SnapshotAnchor(val generation: Long, val head: MarketFingerprint)
+
 /** One included session and the last committed sequence that belongs to the snapshot. */
 data class SnapshotSession(val session: IngestSessionId, val source: MarketSourceIdentity, val highWater: IngestSequence)
 
@@ -33,18 +39,25 @@ class MarketSnapshot internal constructor(
     val rawEvidenceDigest: MarketFingerprint,
     val barCount: Int,
     val canonicalDigest: MarketFingerprint,
+    /** null for a dataset without a trusted reference (V1). */
+    val anchor: SnapshotAnchor? = null,
 ) {
     /** The exact included session set, in the order that the raw digest uses. */
     val sessions: List<SnapshotSession> = frozenList(sessions.sortedBy { it.session.value })
     /** Sessions of the requested sources that had no receipt at capture. They stay excluded forever. */
     val emptySessions: List<IngestSessionId> = frozenList(emptySessions.sortedBy { it.value })
 
-    fun manifestText(): String = record("snapshot-manifest-v1", spec.canonicalText(), schemaFingerprint,
-        record("sessions", *sessions.map {
-            record("session", it.session.value, it.source.canonicalText(), it.highWater.value.toString())
-        }.toTypedArray()),
-        record("empty-sessions", *emptySessions.map { it.value }.toTypedArray()),
-        receiptCount.toString(), rawEvidenceDigest.hex, barCount.toString(), canonicalDigest.hex)
+    /** A snapshot without an anchor has exactly the published V1 manifest. */
+    fun manifestText(): String {
+        val published = record("snapshot-manifest-v1", spec.canonicalText(), schemaFingerprint,
+            record("sessions", *sessions.map {
+                record("session", it.session.value, it.source.canonicalText(), it.highWater.value.toString())
+            }.toTypedArray()),
+            record("empty-sessions", *emptySessions.map { it.value }.toTypedArray()),
+            receiptCount.toString(), rawEvidenceDigest.hex, barCount.toString(), canonicalDigest.hex)
+        return if (anchor == null) published
+        else record("anchored-snapshot-manifest-v1", published, anchor.generation.toString(), anchor.head.hex)
+    }
 
     val manifestFingerprint: MarketFingerprint = MarketFingerprint.ofCanonical(manifestText())
 

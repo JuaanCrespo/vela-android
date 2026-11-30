@@ -26,12 +26,15 @@ class MarketDatasetIsolationTest {
         }
     }
     @Test fun `only dedicated storage and offline ingestion can consume domain and no execution coupling`() {
-        // 3.a.5 adds the unwired offline collector and the pure quality package; 3.a.6 the read-only history package.
-        // Two pure UI mappers may read result types only: quality reports, and history query outcomes.
-        val dataset = listOf("storage", "ingestion", "collector", "quality", "history")
+        // 3.a.5 adds the unwired offline collector and the pure quality package; 3.a.6 the read-only history package;
+        // 3.a.7 the integrity, durable, readiness and Android packages, all still unwired.
+        // Three pure UI mappers may read result types only: quality reports, history query outcomes and readiness.
+        val dataset = listOf("storage", "ingestion", "collector", "quality", "history", "integrity", "durable", "readiness",
+            "android")
             .map { File(main, "com/vela/android/lab/core/marketdataset/$it") }
         val mappers = listOf("VelaDataQualityPresentation" to "quality\\.[A-Za-z]+",
-            "VelaMarketHistoryPresentation" to "history\\.MarketHistory[A-Za-z]+")
+            "VelaMarketHistoryPresentation" to "history\\.MarketHistory[A-Za-z]+",
+            "VelaCollectionReadinessPresentation" to "readiness\\.[A-Za-z]+")
             .map { (name, allowed) -> File(main, "com/vela/android/lab/ui/dashboard/$name.kt") to Regex(allowed) }
         main.walkTopDown().filter { file -> file.extension == "kt" && !file.toPath().startsWith(domain.toPath()) &&
             dataset.none { file.toPath().startsWith(it.toPath()) } && mappers.none { it.first == file } }.forEach {

@@ -296,14 +296,7 @@ class SemanticIntegritySweep(private val reader: MarketDatasetReader, private va
     private fun reading(block: (MarketReadView) -> HistoryResult<SweepState>): HistoryResult<SweepState> =
         when (val read = reader.read(block)) {
             is MarketRead.Success -> read.value
-            is MarketRead.Failed -> HistoryResult.Unavailable(when (read.reason) {
-                MarketReaderFailure.MISSING -> HistoryUnavailableReason.DATASET_MISSING
-                MarketReaderFailure.BUSY -> HistoryUnavailableReason.DATASET_BUSY
-                MarketReaderFailure.CLOSED -> HistoryUnavailableReason.DATASET_CLOSED
-                MarketReaderFailure.UNSUPPORTED_SCHEMA, MarketReaderFailure.INCOMPATIBLE_SCHEMA,
-                MarketReaderFailure.WRONG_DATASET -> HistoryUnavailableReason.DATASET_INCOMPATIBLE
-                MarketReaderFailure.FAILURE -> HistoryUnavailableReason.DATASET_FAILURE
-            })
+            is MarketRead.Failed -> unreadable(read)
         }
 
     private companion object {

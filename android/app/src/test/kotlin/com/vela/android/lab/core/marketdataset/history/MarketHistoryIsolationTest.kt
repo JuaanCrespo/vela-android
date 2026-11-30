@@ -67,7 +67,8 @@ class MarketHistoryIsolationTest {
     }
 
     @Test fun `no application code opens a reader or constructs the history boundary`() {
-        val owners = listOf(File(dataset, "history"), File(dataset, "storage")).map { it.toPath() }
+        // Since 3.a.7 the durable path and the explicit Android factory open readers; neither is wired.
+        val owners = listOf("history", "storage", "durable", "android").map { File(dataset, it).toPath() }
         main.walkTopDown().filter { file -> file.extension == "kt" && owners.none { file.toPath().startsWith(it) } }.forEach {
             assertFalse(Regex("MarketDatasetReader|MarketHistoryRepository\\(|SemanticIntegritySweep\\(|MarketSqlReadSource|" +
                 "MarketHistorySummaries").containsMatchIn(it.readText()), it.name)
@@ -79,6 +80,6 @@ class MarketHistoryIsolationTest {
         assertTrue(schema.contains("const val VERSION = 1"))
         assertTrue(File(main, "com/vela/android/lab/db/room/VelaDatabase.kt").readText().contains("version = 9,"))
         assertFalse(File(app, "schemas/com.vela.android.lab.db.room.VelaDatabase/10.json").exists())
-        assertEquals(6, sources("storage").size)
+        assertEquals(7, sources("storage").size)
     }
 }

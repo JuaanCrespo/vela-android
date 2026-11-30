@@ -120,18 +120,14 @@ class CollectorConcurrencyTest {
         assertEquals(1, writer.writes.get()); assertEquals(1, writer.mostInFlight)
     }
 
-    /** Waits, bounded, until the thread is blocked on a monitor. */
-    private fun awaitBlocked(thread: Thread) {
-        val deadline = System.nanoTime() + 10_000_000_000L
-        while (thread.state != Thread.State.BLOCKED) {
-            assertTrue(thread.isAlive && System.nanoTime() < deadline, "the call did not wait for the delivery: ${thread.state}")
-            Thread.yield()
-        }
-    }
-
     private fun Thread.finish() { join(20_000); assertFalse(isAlive, "$name did not finish: deadlock or endless wait") }
 
-    @Test fun `every call that arrives while a write is in flight waits for its outcome`() {
+    /**
+     * 3.a.7 (audit finding N15) replaces the earlier rule that such a call waited for the write: waiting on another
+     * call is what allowed a writer that calls back to deadlock. Each call now answers at once, while the write is
+     * still open, and none of the answers admits a session, asks for a write or presents the outcome as known.
+     */
+    @Test fun `every call that arrives while a write is in flight answers at once and changes nothing unsafe`() {
         val calls = linkedMapOf<String, (OfflineMarketCollector, OfflineCollectorSession) -> Any?>(
             "start" to { collector, _ -> collector.start(request("S2"), stamp(62)) },
             "delivery" to { _, session -> session.processNext() },
@@ -141,10 +137,9 @@ class CollectorConcurrencyTest {
             "barrier" to { collector, _ -> collector.reconciliationBarrier?.reason },
         )
         val expected = mapOf<String, Any?>(
-            "start" to CollectorStart.Rejected(CollectorStartRejection.RECONCILIATION_REQUIRED), "delivery" to null,
-            "stop" to CollectorTransition.REJECTED_INVALID_STATE, "interrupt" to CollectorTransition.REJECTED_INVALID_STATE,
-            "offer" to CollectorOfferStatus.NOT_COLLECTING,
-            "barrier" to com.vela.android.lab.core.marketdataset.quality.QualityReason.PERSISTENCE_UNCONFIRMED)
+            "start" to CollectorStart.Rejected(CollectorStartRejection.ACTIVE_SESSION), "delivery" to null,
+            "stop" to CollectorTransition.REJECTED_PENDING_INPUT, "interrupt" to CollectorTransition.APPLIED,
+            "offer" to CollectorOfferStatus.QUEUED, "barrier" to null)
         for ((name, call) in calls) {
             val writer = UnlatchedWriter()
             val inside = CountDownLatch(1)
@@ -157,13 +152,23 @@ class CollectorConcurrencyTest {
             assertTrue(inside.await(15, TimeUnit.SECONDS), name)
             var answer: Any? = Unit
             val other = thread { answer = call(collector, session) }
-            awaitBlocked(other)
-            release.countDown()
-            worker.finish(); other.finish()
+            other.join(10_000)
+            assertFalse(other.isAlive, "$name waited for the write in flight")
             assertEquals(expected[name], answer, name)
+            assertTrue(worker.isAlive, "$name: the write is still open")
+            assertEquals(1, writer.writes.get(), "$name: no other write was asked")
+            assertNotEquals(DatasetQualityStatus.COMPLETE_WITHIN_OBSERVED_SCOPE, session.currentQualityReport().status, name)
+            release.countDown()
+            worker.finish()
             assertEquals(1, writer.writes.get(), "$name: no other write was asked")
             assertEquals(1, collector.sessions.size, name)
+            assertEquals(com.vela.android.lab.core.marketdataset.quality.QualityReason.PERSISTENCE_UNCONFIRMED,
+                collector.reconciliationBarrier?.reason, name)
+            assertEquals(CollectorStart.Rejected(CollectorStartRejection.RECONCILIATION_REQUIRED),
+                collector.start(request("AFTER"), stamp(90)), name)
             assertEquals(DatasetQualityStatus.UNKNOWN, session.currentQualityReport().status, name)
+            assertEquals(1, session.snapshot().counters.unconfirmedFrames, name)
+            session.assertBalanced()
         }
     }
 
@@ -238,7 +243,8 @@ class CollectorConcurrencyTest {
                 val random = java.util.Random(seed * 97L + index * 13 + actor)
                 val collector = collectors[index]
                 go.await()
-                repeat(120) {
+                // Calls no longer wait for a write in flight, so an actor needs more of them to meet as many writes.
+                repeat(240) {
                     val session = collector.sessions.lastOrNull()
                     when (random.nextInt(12)) {
                         0, 1 -> {

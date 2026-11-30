@@ -72,4 +72,6 @@ data class SessionQualityInput(
     val endedPosition: Long? = null,
     val endedKnownAt: Long? = endedPosition,
     val firstUnrecordedPosition: Long? = null,
+    /** Processing failed closed while deciding input, so the observations are not complete. */
+    val processingAborted: Boolean = false,
 )

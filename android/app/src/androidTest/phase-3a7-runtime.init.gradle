@@ -1,0 +1,27 @@
+// Test-only build configuration for the separately authorized 3.a.7 runtime validation. Pass explicitly with
+// --init-script. It never changes production build.gradle, source, startup, credentials or capability flags.
+allprojects { candidate ->
+    candidate.plugins.withId('com.android.application') {
+        if (candidate.path != ':app') {
+            throw new GradleException('3.a.7 supports only the audited :app target')
+        }
+        def localFile = candidate.rootProject.file('local.properties')
+        def local = new Properties()
+        if (!localFile.isFile()) throw new GradleException('3.a.7 requires its sanitized local.properties')
+        localFile.withInputStream { local.load(it) }
+        if (local.stringPropertyNames() != ['sdk.dir', 'MANUAL_PAPER_SUBMIT_COMPILED'].toSet() ||
+            local.getProperty('MANUAL_PAPER_SUBMIT_COMPILED') != 'false' ||
+            new File(local.getProperty('sdk.dir')).canonicalFile != new File('C:/Android/Sdk').canonicalFile) {
+            throw new GradleException('3.a.7 rejects credentials, unknown properties or unsafe build flags')
+        }
+        if (candidate.file('src/main/kotlin/com/vela/android/lab/ui/showcase').exists()) {
+            throw new GradleException('3.a.7 must be built from a clean detached production tree')
+        }
+        candidate.extensions.getByName('androidComponents').finalizeDsl { android ->
+            android.defaultConfig.testInstrumentationRunner =
+                'com.vela.android.lab.core.marketdataset.runtime.phase3a7.Phase3a7Runner'
+            android.sourceSets.getByName('androidTest').manifest
+                .srcFile('src/androidTest/phase-3a7/AndroidManifest.xml')
+        }
+    }
+}
